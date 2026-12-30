@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Environment and credentials
+.env
+*.env
+.env.*
+*.key
+*.pem
+
+# Python environments and caches
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Local built binaries & downloaded tinyASR models (not committed)
+/bin/
+/models/*.gz
+/models/*.tzf
+/models/*.onnx
+/models/*.bin

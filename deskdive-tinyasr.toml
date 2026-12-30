@@ -1,0 +1,46 @@
+# DeskDive with NATIVE in-process tinyASR (zero loopback server, 100% offline STT).
+# Build: cargo build --release --features tinyasr
+# Run:   deskdive.exe run --config deskdive-tinyasr.toml
+version = 2
+
+[providers.tinyasr]
+kind = "tinyasr"
+# Point to any downloaded tinyASR model pack (silero_vad.onnx[.gz] and optional
+# tinylid.bin[.gz] are auto-discovered in the same directory):
+#   English:  models/en-es-it-pt.tzf.gz  (30.71 MiB)
+#   Hindi:    models/hi-mr-ur.tzf.gz     (30.37 MiB)
+#   Kannada:  models/ta-te-kn-ml.tzf.gz  (36.95 MiB)
+model = "models/en-es-it-pt.tzf.gz"
+# Language code: "en", "hi", "kn", or "auto" (uses tinylid.bin.gz)
+transcription_language = "en"
+
+[providers.gemini]
+kind = "gemini-http"
+model = "gemini-3.1-flash-lite"
+api_key_env = "GEMINI_API_KEY"
+
+[routing]
+prompt_target = "local_brain"
+speech = "tinyasr"
+brain = "gemini"
+decide = "local"
+motor = "direct"
+verify = "os"
+
+[control]
+task_kind = "guide"
+model_timeout_secs = 60
+wake_enabled = true
+wake_words = ["Sankalpa", "Sankalp", "San kalpa"]
+early_asr_ms = 250
+min_silence_ms = 600
+min_speech_ms = 100
+
+[ui]
+voice_transcript = true
+native_ocr = false
+locale = "en"
+hud_style = "pill"
+hud_anchor = "top-right"
+hud_scale = 1.0
+share_annotations = false

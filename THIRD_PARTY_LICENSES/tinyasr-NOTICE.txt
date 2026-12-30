@@ -1,0 +1,20 @@
+tinyASR Third-Party Notice
+==========================
+
+This DeskDive integration optionally includes `tinyasr` (under `vendor/tinyasr/`),
+enabled via the `tinyasr` Cargo feature.
+
+1. tinyasr source code & model weights
+   Source:  https://github.com/dkaraush/tinyasr
+            https://huggingface.co/TelegramMessenger/TinyASR
+   License: Apache License 2.0 (see THIRD_PARTY_LICENSES/Apache-2.0.txt and vendor/tinyasr/LICENSE)
+
+2. Silero VAD (`silero_vad.onnx` / `silero_vad.onnx.gz`, external model file)
+   Source:  https://github.com/snakers4/silero-vad
+   License: MIT License
+
+3. Model training corpus attribution
+   tinyasr models were trained primarily on YODAS v3 (ESPnet),
+   licensed under Creative Commons Attribution 3.0 (CC BY 3.0):
+   https://huggingface.co/datasets/espnet/yodas3
+   https://creativecommons.org/licenses/by/3.0/
