@@ -528,6 +528,60 @@ mod tests {
         assert!(matches!(err, ModelError::Config(_)));
     }
 
+    #[test]
+    fn corrupted_model_file_returns_unavailable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_model = dir.path().join("bad.tzf.gz");
+        let bad_vad = dir.path().join("silero_vad.onnx.gz");
+        std::fs::write(&bad_model, b"\x1f\x8b\x08\x00not-valid-gzip").unwrap();
+        std::fs::write(&bad_vad, b"not-valid-onnx").unwrap();
+        let cfg = TinyAsrConfig {
+            model_path: bad_model,
+            vad_path: bad_vad,
+            lid_path: None,
+            language: "en".into(),
+            threads: 1,
+            beam: 4,
+            hotwords: vec![],
+        };
+        let err = LoadedEngine::load(&cfg).err().unwrap();
+        assert!(matches!(err, ModelError::Unavailable(_)));
+    }
+
+    #[test]
+    fn loads_en_hi_kn_models_individually_without_reloading() {
+        let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
+        let vad = models_dir.join("silero_vad.onnx.gz");
+        if !vad.is_file() {
+            return;
+        }
+        for (file, lang) in [
+            ("en-es-it-pt.tzf.gz", "en"),
+            ("hi-mr-ur.tzf.gz", "hi"),
+            ("ta-te-kn-ml.tzf.gz", "kn"),
+        ] {
+            let path = models_dir.join(file);
+            if !path.is_file() {
+                continue;
+            }
+            let cfg = TinyAsrConfig {
+                model_path: path,
+                vad_path: vad.clone(),
+                lid_path: None,
+                language: lang.into(),
+                threads: 2,
+                beam: 4,
+                hotwords: vec![],
+            };
+            let loaded = LoadedEngine::load(&cfg).expect("valid language pack loads");
+            assert!(
+                loaded.models.langs().iter().any(|l| l.starts_with(lang)),
+                "expected {lang} in {:?}",
+                loaded.models.langs()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cancellation_terminates_stream_cleanly() {
         let model = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/en-es-it-pt.tzf.gz");

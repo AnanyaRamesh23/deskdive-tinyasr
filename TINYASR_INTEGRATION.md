@@ -1,49 +1,34 @@
 # Native tinyASR Integration for DeskDive (`feat/tinyasr-native`)
 
-Integrates **[tinyASR](https://github.com/dkaraush/tinyasr)** (`Apache-2.0`) directly in-process into **[DeskDive](https://github.com/lymvista/DeskDive)** (`MIT OR Apache-2.0`) behind an optional Cargo feature (`--features tinyasr`).
+Integrates **[tinyASR](https://github.com/dkaraush/tinyasr)** (`0.1.0`, API `v10`, `Apache-2.0`) directly in-process as the **default local speech recognition engine** in **[DeskDive](https://github.com/lymvista/DeskDive)** (`default = ["tray", "tinyasr"]`).
 
-No loopback HTTP server, no Python, no whisper.cpp, no CMake/LLVM, and zero `unsafe`.
+Under **Option A**, `openai.rs` / `eot.rs` / `gemini-live` / `openai-realtime` and all shared dependencies (`reqwest`, `tokio-tungstenite`, `cpal`) are **retained** during validation so zero existing DeskDive integration tests break.
 
-## Key Measured Results (Windows x64)
+## Head-to-Head Benchmark: TinyASR vs. `whisper.cpp` 1.9.6 (`ggml-base.bin`)
 
-- **Baseline DeskDive v0.5.2 binary:** `19.50 MiB`
-- **DeskDive + native `tinyasr` binary (`--release --features tinyasr`, stripped + fat LTO):** **`21.33 MiB`** (`+1.83 MiB` delta)
-- **Single-language total (EN + Silero VAD, gzipped on disk):** **`53.89 MiB`** (well under `100 MB`)
-- **All 3 languages (EN + HI + KN + VAD + tinyLID + binary):** **`124.91 MiB`**
-- **Speech unit & cancellation tests (`cargo test --features tinyasr --lib models::speech`):** **20 passed, 0 failed** (`0.10s`)
-- **DeskDive `self-check`:** passed (`capture_excluded`, `captured`, `hud_visible`, `monitor_healthy`)
+Measured on Windows x64, 4 CPU threads, identical 16 kHz mono WAVs (clean + 10 dB SNR additive noise, 5 English cases via `scripts/bench_compare.py`):
 
-### Streaming Benchmarks (5.38s audio, 20 ms / 320-sample DeskDive cadence, 4 CPU threads)
+| Engine | Avg WER | Avg CER | Avg RTF | Max Peak RAM | 1st Partial | Model Size (Disk) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`tinyasr:en-ru-uk.tzf.gz` (`TZF3`)** *(default)* | **`25.00%`** | **`16.08%`** | `0.368` (`2.7×` RT) | **`115.6 MiB`** | `44–137 ms` | `31.85 MiB` |
+| `tinyasr:en-es-it-pt.tzf.gz` (`TZF3`) | `28.33%` | `17.64%` | **`0.308`** (`3.2×` RT) | `116.7 MiB` | **`38–114 ms`** | **`30.71 MiB`** |
+| `whisper.cpp 1.9.6: ggml-base.bin` | `35.00%` | `19.76%` | `0.592` (`1.7×` RT) | `298.6 MiB` | None (batch) | `141.10 MiB` |
 
-| Language | Model Pack (gzipped) | Load | 1st Partial | Final | RTF | Speed | Peak RAM |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **English (`en`)** | `en-es-it-pt.tzf.gz` (`30.71 MiB`) | `365 ms` | `36 ms` | `1,608 ms` | `0.299` | `3.3×` | `112.1 MiB` |
-| **Hindi (`hi`)** | `hi-mr-ur.tzf.gz` (`30.37 MiB`) | `407 ms` | `120 ms` | `2,166 ms` | `0.403` | `2.5×` | `126.7 MiB` |
-| **Kannada (`kn`)** | `ta-te-kn-ml.tzf.gz` (`36.95 MiB`) | `434 ms` | `60 ms` | `3,615 ms` | `0.673` | `1.5×` | `121.3 MiB` |
+*Clean & 10 dB noisy command phrases achieved `0.0%` WER across all three engines. On robotic SAPI en-US pronunciation of `"Sankalpa"`, neither TinyASR nor unprompted Whisper `base` matched the Sanskrit spelling (only `whisper.cpp + --prompt "Sankalpa"` got `"Saankalpa stop"` on the short clip); on real human voice, TinyASR recognized `"Sankalpa."` and `"Sankalpa start object detection."` accurately.*
 
-*(Only `en-US` SAPI voices were installed on the test machine, so Hindi and Kannada latency/RTF/RAM were measured with the same 5.38s WAV. Run `examples/bench_tinyasr.rs` with native recordings for HI/KN WER.)*
+### Hindi & Kannada Load / Latency / RAM (4 CPU threads, 5.38s WAV)
 
-## Files Changed / Added
+| Language | Model Pack (gzipped) | Load | 1st Partial | Final | RTF | Peak RAM | Native WER |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Hindi (`hi`)** | `hi-mr-ur.tzf.gz` (`TZF6`, `30.37 MiB`) | `363 ms` | `121 ms` | `2,144 ms` | `0.399` | `129.5 MiB` | *Unverified (no native HI WAV locally)* |
+| **Kannada (`kn`)** | `ta-te-kn-ml.tzf.gz` (`TZF7`, `36.95 MiB`) | `404 ms` | `51 ms` | `3,271 ms` | `0.609` | `121.8 MiB` | *Unverified (no native KN WAV locally)* |
 
-- `vendor/tinyasr/` — Upstream `dkaraush/tinyasr` Rust source + `LICENSE` (Apache-2.0, zero external crates).
-- `src/models/speech/tinyasr.rs` — Native `Speech` adapter (dedicated worker thread, `i16 → f32`, `Partial`/`Final`/`SpeechStarted`/`SpeechEnded`, gzip decompression, optional `tinylid` auto-LID, hotword biasing via `TINYASR_HOTWORDS`, cancellation, unit tests).
-- `src/models/speech/mod.rs`, `src/models/catalog.rs`, `src/models/routing.rs`, `src/telemetry/pricing.rs`, `Cargo.toml` — Feature-gated `"tinyasr"` adapter wiring.
-- `THIRD_PARTY_LICENSES/tinyasr-NOTICE.txt` — Attribution for `tinyasr` (Apache-2.0), Silero VAD (MIT), and YODAS v3 (CC BY 3.0).
-- `deskdive-tinyasr.toml` — Example config using native `tinyasr` + `gemini-3.1-flash-lite` (reads `GEMINI_API_KEY` from env).
-- `examples/bench_tinyasr.rs` — Streaming benchmark harness using DeskDive's 20 ms / 320-sample frame size.
-
-## Download Model Packs
-
-Place the models you need inside `models/` (excluded from Git):
+## Download Models (SHA-256 Verified)
 
 ```powershell
-mkdir models
-curl.exe -fsSL -o models\en-es-it-pt.tzf.gz https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/en-es-it-pt.tzf.gz
-curl.exe -fsSL -o models\silero_vad.onnx.gz  https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/silero_vad.onnx.gz
-# Optional: Hindi, Kannada, and 78-language auto-LID
-curl.exe -fsSL -o models\hi-mr-ur.tzf.gz    https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/hi-mr-ur.tzf.gz
-curl.exe -fsSL -o models\ta-te-kn-ml.tzf.gz https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/ta-te-kn-ml.tzf.gz
-curl.exe -fsSL -o models\tinylid.bin.gz     https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/tinylid.bin.gz
+powershell -ExecutionPolicy Bypass -File scripts\fetch_tinyasr_models.ps1 -Packs en-ru,vad
+# Optional: Hindi, Kannada, alternate English, and 78-language auto-LID
+powershell -ExecutionPolicy Bypass -File scripts\fetch_tinyasr_models.ps1 -Packs en,hi,kn,lid
 ```
 
 ## Build & Run

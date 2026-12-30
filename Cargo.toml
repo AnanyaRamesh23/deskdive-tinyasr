@@ -9,7 +9,7 @@ homepage = "https://deskdive.dev/"
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["tray"]
+default = ["tray", "tinyasr"]
 tray = ["dep:zbus", "zbus/service"]
 tinyasr = ["dep:tinyasr", "dep:flate2"]
 wayland = [

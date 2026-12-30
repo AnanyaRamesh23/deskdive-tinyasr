@@ -94,7 +94,7 @@ fn join_words(words: &[tinyasr::Word]) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 4 {
-        eprintln!("usage: bench_tinyasr <model.tzf.gz> <vad.onnx.gz> <lang> <wav>");
+        eprintln!("usage: bench_tinyasr <model.tzf.gz> <vad.onnx.gz> <lang> <wav> [--hotwords a,b]");
         std::process::exit(2);
     }
     let (model_p, vad_p, lang, wav_p) = (
@@ -103,6 +103,23 @@ fn main() {
         &args[2],
         Path::new(&args[3]),
     );
+    let mut hotwords: Vec<String> = Vec::new();
+    let mut i = 4;
+    while i < args.len() {
+        if args[i] == "--hotwords"
+            && let Some(val) = args.get(i + 1)
+        {
+            hotwords = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
     let audio = read_wav_16k_f32(wav_p);
     let audio_s = audio.len() as f64 / 16000.0;
 
@@ -119,6 +136,10 @@ fn main() {
 
     let t_stream = Instant::now();
     let mut session = Session::new(&models, lang, Options::default()).expect("session");
+    if !hotwords.is_empty() {
+        let refs: Vec<&str> = hotwords.iter().map(String::as_str).collect();
+        session.set_context_phrases(&refs, tinyasr::DEFAULT_CONTEXT_SCORE);
+    }
     let mut first_partial_ms: Option<u128> = None;
     let mut commits = Vec::new();
     let mut last_partial = String::new();

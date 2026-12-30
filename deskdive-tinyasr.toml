@@ -5,12 +5,13 @@ version = 2
 
 [providers.tinyasr]
 kind = "tinyasr"
-# Point to any downloaded tinyASR model pack (silero_vad.onnx[.gz] and optional
-# tinylid.bin[.gz] are auto-discovered in the same directory):
-#   English:  models/en-es-it-pt.tzf.gz  (30.71 MiB)
-#   Hindi:    models/hi-mr-ur.tzf.gz     (30.37 MiB)
-#   Kannada:  models/ta-te-kn-ml.tzf.gz  (36.95 MiB)
-model = "models/en-es-it-pt.tzf.gz"
+# Selected English pack from head-to-head benchmark vs Whisper base:
+#   English (winner): models/en-ru-uk.tzf.gz     (TZF3, 31.85 MiB, avg WER 25.00% vs Whisper 35.00%)
+#   English (alt):    models/en-es-it-pt.tzf.gz  (TZF3, 30.71 MiB, avg WER 28.33%, faster RTF 0.308)
+#   Hindi:            models/hi-mr-ur.tzf.gz     (TZF6, 30.37 MiB)
+#   Kannada:          models/ta-te-kn-ml.tzf.gz  (TZF7, 36.95 MiB)
+# silero_vad.onnx[.gz] and optional tinylid.bin[.gz] are auto-discovered beside the model.
+model = "models/en-ru-uk.tzf.gz"
 # Language code: "en", "hi", "kn", or "auto" (uses tinylid.bin.gz)
 transcription_language = "en"
 
