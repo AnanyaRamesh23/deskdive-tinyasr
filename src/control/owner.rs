@@ -315,6 +315,77 @@ struct Sampling {
     capture: BoxFuture<'static, (ExchangeRef, Result<Observation, ControlError>)>,
 }
 
+fn static_reason_label(reason: &str) -> &str {
+    match reason {
+        "stale_target"
+        | "stale_context"
+        | "elevated_target"
+        | "input_unavailable"
+        | "protected_entry"
+        | "policy_denied"
+        | "preflight_unavailable"
+        | "boundary_unresolved"
+        | "observation_expired"
+        | "surface_revoked"
+        | "adapter_unavailable"
+        | "stream_stalled"
+        | "entry_evidence_required"
+        | "confirmation_unavailable"
+        | "Desktop input disabled"
+        | "Unsupported semantic action"
+        | "Unsupported desktop action" => reason,
+        _ => "other",
+    }
+}
+
+fn control_error_label(error: &ControlError) -> String {
+    match error {
+        ControlError::ReviewRejected(r) => format!("review_rejected:{r:?}"),
+        ControlError::Blocked(s) => format!("blocked:{s:?}"),
+        ControlError::InvalidRequest(reason) => {
+            format!("invalid_request:{}", static_reason_label(reason))
+        }
+        ControlError::Desktop(DesktopError::Preflight(c)) => format!("preflight:{c:?}"),
+        ControlError::Desktop(DesktopError::InvalidInput(_)) => "desktop_invalid_input".to_owned(),
+        ControlError::Desktop(DesktopError::Backend(_)) => "desktop_backend".to_owned(),
+        ControlError::Desktop(DesktopError::Unavailable(_)) => "desktop_unavailable".to_owned(),
+        ControlError::Desktop(DesktopError::Cancelled) => "desktop_cancelled".to_owned(),
+        ControlError::Unavailable => "unavailable".to_owned(),
+        _ => "other".to_owned(),
+    }
+}
+
+fn is_stale_target_error(error: &ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::Desktop(DesktopError::Preflight(
+            RefusalCode::StaleTarget | RefusalCode::PreflightUnavailable
+        ))
+    ) || matches!(error, ControlError::InvalidRequest(reason) if reason == "stale_target")
+}
+
+async fn refresh_stale_observation(
+    work: &mut Work,
+    protected: &[WindowIdentity],
+    unidentified: bool,
+) {
+    work.last = None;
+    if work.binding.kind == SurfaceKind::Native && (unidentified || !protected.is_empty()) {
+        let Ok((entry, window)) = capture_probe(work).await else {
+            work.capture_failed.store(true, Ordering::Relaxed);
+            return;
+        };
+        if capture_denied(&entry, window.as_ref(), protected, unidentified) {
+            work.entry = Some(TextEntryEvidence::Protected);
+            work.capture_failed.store(true, Ordering::Relaxed);
+            return;
+        }
+    }
+    if work.capture(work.capture_request.clone()).await.is_err() {
+        work.capture_failed.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Sampling {
     async fn drain(pending: Option<Self>) {
         if let Some(sample) = pending {
@@ -1962,9 +2033,13 @@ impl Owner {
                     }));
                 }
                 Ok(AdmissionDecision::Block(reason)) => {
+                    tracing::debug!(reason = static_reason_label(&reason), "admit_blocked");
                     self.finish_step(reply, Ok(ResultMsg::Failed(reason)));
                 }
-                Err(error) => self.finish_step(reply, Err(error)),
+                Err(error) => {
+                    tracing::debug!(error_kind = %control_error_label(&error), "admit_error");
+                    self.finish_step(reply, Err(error));
+                }
             },
             Completion::Submitted(reply, None, result) if reply.discovery => {
                 if matches!(
@@ -2251,6 +2326,7 @@ impl Owner {
             capture_request: self.capture_request.clone(),
             capture_failed: Default::default(),
             client_frame: false,
+            refresh_after_receipt: false,
             last: self.last.clone(),
         }
     }
@@ -2837,6 +2913,16 @@ impl Owner {
             {
                 result = Err(error);
             }
+            if !reply.local()
+                && reply.tool.is_some()
+                && (matches!(&result, Err(error) if is_stale_target_error(error))
+                    || matches!(
+                        &result,
+                        Ok(AdmissionDecision::Block(reason)) if reason == "stale_target"
+                    ))
+            {
+                refresh_stale_observation(&mut work, &protected, unidentified).await;
+            }
             (work, Completion::Admitted(reply, update, result))
         }));
     }
@@ -2968,6 +3054,7 @@ impl Owner {
         });
         let late = self.late_protection.0.clone();
         work.options = reply.options;
+        work.refresh_after_receipt = !reply.local() && reply.tool.is_some() && !reply.still;
         let checkpoints = self
             .block
             .as_ref()
@@ -2980,6 +3067,8 @@ impl Owner {
         let cues = self.feedback();
         let fragment = matches!(update, Update::Begin(_) | Update::Delta(_));
         let ack = self.ack();
+        let protected = self.protected_windows.clone();
+        let unidentified = self.protected_input && protected.is_empty();
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let mut progress = None;
@@ -3027,12 +3116,34 @@ impl Owner {
                     result?
                 } else {
                     match work.execute(update, instant, pin.as_ref(), before.as_mut(), raw_desktop.as_ref(), checkpoints.as_deref()).await {
-                        Ok(result) => result,
+                        Ok(result) => {
+                            let tag = match &result {
+                                ResultMsg::Executed { .. } => "executed",
+                                ResultMsg::Verified(_) => "verified",
+                                ResultMsg::AppliedUnverified { .. } => "applied_unverified",
+                                ResultMsg::Planned { .. } => "planned",
+                                ResultMsg::Failed(_) => "failed",
+                                ResultMsg::StillExported { .. } => "still_exported",
+                                ResultMsg::Block(_) => "block",
+                                ResultMsg::Nack { .. } => "nack",
+                            };
+                            tracing::debug!(outcome = tag, "work_execute_result");
+                            result
+                        }
                         Err(error) => {
+                            let kind = control_error_label(&error);
+                            tracing::debug!(error_kind = %kind, "work_execute_error");
                             if primitive && let Some(receipt) = work.attempt.as_ref()
                                 .and_then(|a| a.interrupted_input(started_at))
                             {
                                 return Ok(receipt);
+                            }
+                            if !reply.local()
+                                && reply.tool.is_some()
+                                && fixed.is_none()
+                                && is_stale_target_error(&error)
+                            {
+                                refresh_stale_observation(&mut work, &protected, unidentified).await;
                             }
                             return Err(error);
                         }

@@ -685,7 +685,10 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
 
 enum AfterTools {
     Pending,
-    Respond(Vec<Value>),
+    Respond {
+        answers: Vec<Value>,
+        clear_scene: bool,
+    },
 }
 
 impl Transcript {
@@ -896,13 +899,21 @@ impl Transcript {
             self.results.push(result.clone());
             return Ok(AfterTools::Pending);
         }
+        let clear_scene = self
+            .results
+            .iter()
+            .chain([result])
+            .any(|msg| !matches!(msg, ResultMsg::Failed(_)));
         let batch = self.pending.iter().zip(self.results.iter().chain([result]));
         let answers = codec.answers(
             batch
                 .map(|((call, _), result)| codec.answer(call, &result.wire_payload()))
                 .collect(),
         );
-        Ok(AfterTools::Respond(answers))
+        Ok(AfterTools::Respond {
+            answers,
+            clear_scene,
+        })
     }
 }
 
@@ -1197,7 +1208,26 @@ impl<C: Codec> Client<C> {
                     cfg.usage.record_image();
                 }
                 watch.since = Instant::now();
-                Ok(watch.wait(deadline, Records::attempt(request)))
+                let is_local = cfg.transport.is_local();
+                let attempt = async move {
+                    if is_local {
+                        Records::attempt(request).await
+                    } else {
+                        match tokio::time::timeout(
+                            Duration::from_secs(26),
+                            Records::attempt(request),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(AttemptError {
+                                limited: true,
+                                error: ModelError::Transport("HTTP response timed out".into()),
+                            }),
+                        }
+                    }
+                };
+                Ok(watch.wait(deadline, attempt))
             },
         )
         .await?;
@@ -1305,9 +1335,23 @@ impl<C: Codec> Client<C> {
         let (calls, updates, finish, text, batch_start, mut publication) = loop {
             let attempt_id = recovery.start()?;
             turn.refresh(&history.epoch, item)?;
+            let attempt_ctx;
+            let effective_ctx = if let Some(deadline) = turn
+                .owner
+                .as_ref()
+                .and_then(|(_, snapshot)| snapshot.deadline)
+            {
+                attempt_ctx = Ctx {
+                    deadline: deadline.min(ctx.deadline),
+                    ..ctx.clone()
+                };
+                &attempt_ctx
+            } else {
+                ctx
+            };
             let offset = Self::stage(&turn, &mut staged)?;
             self.admit(
-                ctx,
+                effective_ctx,
                 history,
                 &mut turn,
                 std::mem::take(&mut force),
@@ -1323,7 +1367,14 @@ impl<C: Codec> Client<C> {
                 ends: Vec::new(),
             };
             let reply = match self
-                .complete(ctx, history, request, &turn, events, &mut publication)
+                .complete(
+                    effective_ctx,
+                    history,
+                    request,
+                    &turn,
+                    events,
+                    &mut publication,
+                )
                 .await
             {
                 Ok(Some(reply)) => reply,
@@ -1626,7 +1677,16 @@ impl<C: Codec> Brain for Client<C> {
                             waiting = history.waiting();
                             continue;
                         }
-                        AfterTools::Respond(answers) => answers,
+                        AfterTools::Respond {
+                            answers,
+                            clear_scene,
+                        } => {
+                            if clear_scene {
+                                // Clear stale frame identity unless a fresh observation supersedes it.
+                                history.scene.observation_id = None;
+                            }
+                            answers
+                        }
                     },
                     BrainInput::Audio(_) => {
                         return Err(ModelError::Config(
@@ -3288,5 +3348,169 @@ pub(in crate::models) mod tests {
             Ok(())
         });
         events.try_collect::<Vec<_>>().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_response_uses_refreshed_snapshot_deadline_across_turns() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = brain::build(&profile("openai-compat", &listener), None).unwrap();
+        let session = SessionContext::default();
+        let mut ctx = context();
+        ctx.deadline = Instant::now() + Duration::from_secs(30);
+
+        let mut first_snap = snapshot(&session, 1);
+        first_snap.deadline = Some(Instant::now() + Duration::from_millis(120));
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let input = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
+        let (owner, mut output) =
+            ExchangeContext::open(first_snap, || None, || model.open(ctx, input.boxed()));
+
+        let ok_records = [json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok"}}]})];
+        tx.send(BrainInput::Text("turn 1".into())).unwrap();
+        let ((), _) = tokio::join!(
+            async {
+                while output.try_next().await.unwrap().unwrap() != BrainEvent::UtteranceComplete {}
+            },
+            reply(&listener, &ok_records),
+        );
+
+        // Wait past turn 1's snapshot.deadline, then refresh snapshot.deadline for turn 2.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let mut second_snap = snapshot(&session, 2);
+        second_snap.deadline = Some(Instant::now() + Duration::from_secs(5));
+        owner.send_replace(second_snap);
+        tx.send(BrainInput::Text("turn 2".into())).unwrap();
+        drop(tx);
+
+        let (events, _) = tokio::join!(
+            output.try_collect::<Vec<_>>(),
+            reply(&listener, &ok_records),
+        );
+        let events = events.unwrap();
+        assert_eq!(
+            events,
+            [
+                BrainEvent::TextDelta("ok".into()),
+                BrainEvent::UtteranceComplete
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_result_clears_stale_observation_id_until_new_observation() {
+        use crate::{
+            control::Timings,
+            desktop::Receipt,
+            models::{Observation, Rect},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = brain::build(&profile("openai-compat", &listener), None).unwrap();
+        let frame = |id| BrainInput::Observation {
+            observation: Observation {
+                observation_id: id,
+                captured_at: Instant::now(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+                frame: Arc::new(image::RgbaImage::new(2, 2)),
+                monitors: vec![],
+                active_window: None,
+                pointer: None,
+            },
+            scene_revision: id,
+        };
+        let now = Instant::now();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let input = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
+        let mut events = model.open(context(), input.boxed());
+
+        let reply_call = |id: &str, name: &str, args: &str| {
+            [
+                json!({"choices":[{"finish_reason":"tool_calls","delta":{"tool_calls":[{
+                    "index":0,"id":id,"function":{"name":name,"arguments":args}
+                }]}}]}),
+            ]
+        };
+        async fn next_update(
+            events: &mut futures::stream::BoxStream<'static, Result<BrainEvent, ModelError>>,
+        ) -> crate::control::Envelope {
+            loop {
+                if let BrainEvent::Update { envelope, .. } =
+                    events.try_next().await.unwrap().unwrap()
+                {
+                    return envelope;
+                }
+            }
+        }
+
+        tx.send(frame(11)).unwrap();
+        tx.send(BrainInput::Text("look".into())).unwrap();
+        let first_reply = reply_call("first", "inspect", "{}");
+        let (first, _) = tokio::join!(next_update(&mut events), reply(&listener, &first_reply));
+        assert_eq!(first.command_id, "first");
+        assert_eq!(first.observation_id, Some(11));
+
+        // Deliver Nack without any new observation yet; next turn must not carry stale id 11.
+        tx.send(BrainInput::ToolResult {
+            command_id: "first".into(),
+            result: ResultMsg::Nack {
+                reason: "Stale observation".into(),
+                current_generation: 1,
+                current_revision: 12,
+            },
+        })
+        .unwrap();
+        let second_reply = reply_call("second", "press_key", r#"{"keys":["Return"]}"#);
+        let (second, _) = tokio::join!(next_update(&mut events), reply(&listener, &second_reply));
+        assert_eq!(second.command_id, "second");
+        assert_eq!(second.observation_id, None);
+
+        // Once a fresh observation arrives with the next tool result, its id binds normally.
+        tx.send(frame(12)).unwrap();
+        tx.send(BrainInput::ToolResult {
+            command_id: "second".into(),
+            result: ResultMsg::Executed {
+                receipt: Receipt {
+                    observation_id: 12,
+                    started_at: now,
+                    completed_at: now,
+                },
+                timings: Timings {
+                    queued: Duration::ZERO,
+                    grounding: None,
+                    execution: Duration::ZERO,
+                },
+            },
+        })
+        .unwrap();
+        let third_reply = reply_call("third", "inspect", "{}");
+        let (third, _) = tokio::join!(next_update(&mut events), reply(&listener, &third_reply));
+        assert_eq!(third.command_id, "third");
+        assert_eq!(third.observation_id, Some(12));
+
+        // AppliedUnverified without a new observation also clears stale observation_id.
+        tx.send(BrainInput::ToolResult {
+            command_id: "third".into(),
+            result: ResultMsg::AppliedUnverified {
+                receipt: Receipt {
+                    observation_id: 12,
+                    started_at: now,
+                    completed_at: now,
+                },
+                reason: "Foreground changed during capture".into(),
+            },
+        })
+        .unwrap();
+        drop(tx);
+        let fourth_reply = reply_call("fourth", "inspect", "{}");
+        let (fourth, _) = tokio::join!(next_update(&mut events), reply(&listener, &fourth_reply));
+        assert_eq!(fourth.command_id, "fourth");
+        assert_eq!(fourth.observation_id, None);
+        let tail = events.try_collect::<Vec<_>>().await.unwrap();
+        assert!(tail.is_empty());
     }
 }

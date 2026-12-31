@@ -26,15 +26,17 @@ Measured on Windows x64, 4 CPU threads, identical 16 kHz mono WAVs (clean + 10 d
 ## Download Models (SHA-256 Verified)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\fetch_tinyasr_models.ps1 -Packs en-ru,vad
+powershell -ExecutionPolicy Bypass -Command "& '.\scripts\fetch_tinyasr_models.ps1' -Packs en-ru,vad"
 # Optional: Hindi, Kannada, alternate English, and 78-language auto-LID
-powershell -ExecutionPolicy Bypass -File scripts\fetch_tinyasr_models.ps1 -Packs en,hi,kn,lid
+powershell -ExecutionPolicy Bypass -Command "& '.\scripts\fetch_tinyasr_models.ps1' -Packs en,hi,kn,lid"
 ```
 
 ## Build & Run
 
+`tinyasr` is included in DeskDive's default Cargo features (`default = ["tray", "tinyasr"]`, Cargo package version `0.5.2`; `flate2` pulls pure-Rust `crc32fast`, `miniz_oxide`, and `zlib-rs` in `Cargo.lock`). Pass `--no-default-features` to build without it.
+
 ```powershell
-cargo build --release --features tinyasr
+cargo build --release --bin deskdive
 setx GEMINI_API_KEY "<your-key>"
 $env:TINYASR_HOTWORDS = "Sankalpa"
 target\release\deskdive.exe run --config deskdive-tinyasr.toml --transcript
@@ -43,8 +45,8 @@ target\release\deskdive.exe run --config deskdive-tinyasr.toml --transcript
 Run tests & benchmark:
 
 ```powershell
-cargo test --features tinyasr --lib models::speech
-cargo run --release --features tinyasr --example bench_tinyasr -- models/en-es-it-pt.tzf.gz models/silero_vad.onnx.gz en sample.wav
+cargo test --lib models::speech
+cargo run --release --example bench_tinyasr -- models/en-es-it-pt.tzf.gz models/silero_vad.onnx.gz en sample.wav
 ```
 
 ## Licensing

@@ -160,6 +160,17 @@ pub(crate) async fn resolve_launch_target(target: &str) -> Result<ResolvedLaunch
         .await
 }
 
+pub(crate) async fn visible_window_ids() -> Vec<String> {
+    focus::list_windows()
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.id)
+        .collect()
+}
+
 fn rect(raw: RECT) -> Rect {
     Rect {
         x: raw.left,
@@ -694,6 +705,7 @@ impl Driver for Win32Desktop {
     }
 
     fn visible_frame_bounds(&self, window: &WindowInfo) -> Option<Rect> {
+        let _pixels = PhysicalPixels::enter().ok()?;
         focus::visible_frame_bounds(&window.id)
     }
 
@@ -705,6 +717,10 @@ impl Driver for Win32Desktop {
             if target.evidence.binding != desktop.binding().reference
                 || target.evidence.source_revision != desktop.source_revision(id)
             {
+                tracing::debug!(
+                    reason = "binding_or_source",
+                    "win32_preflight_target_changed"
+                );
                 return CheckResult::Changed;
             }
             let Some(frame) = desktop
@@ -724,6 +740,10 @@ impl Driver for Win32Desktop {
                         || !monitors.iter().any(|m| m.bounds.contains(x, y))
                 })
             {
+                tracing::debug!(
+                    reason = "monitors_or_anchor",
+                    "win32_preflight_target_changed"
+                );
                 return CheckResult::Changed;
             }
             focus::preflight(&target)
@@ -846,8 +866,8 @@ impl Driver for Win32Desktop {
             edge.check()?;
             let element =
                 focus::live_element(self.semantics.as_deref(), &editor, &mut session).await?;
-            let checked = Instant::now();
             edge.preflight().await?;
+            let checked = Instant::now();
             focus::check_editor(&mut editor, &window, element.as_ref())?;
             edge.check()?;
             let scalar = match (unit, editor.target) {

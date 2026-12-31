@@ -850,7 +850,8 @@ impl Catalog {
         let engine = EnginePresetId::from_kind(provider.kind.trim());
         let model = self.effective_model(provider).map(ToOwned::to_owned);
         let kind = provider.kind.trim();
-        let requires_model = (!engine.is_known_local_engine() || engine == EnginePresetId::Ollama)
+        let requires_model = (!engine.is_known_local_engine()
+            || matches!(engine, EnginePresetId::Ollama | EnginePresetId::TinyAsr))
             && (matches!(
                 protocol,
                 WireProtocol::OpenAiResponses
@@ -858,6 +859,7 @@ impl Catalog {
                     | WireProtocol::GeminiHttp
                     | WireProtocol::OllamaChat
                     | WireProtocol::OpenAiTranscribe
+                    | WireProtocol::TinyAsr
                     | WireProtocol::OpenAiRealtime
                     | WireProtocol::OpenAiDecisions
                     | WireProtocol::GeminiDecisions
@@ -1673,5 +1675,18 @@ mod tests {
                 assert_eq!(route.capabilities.structured_tools, tools);
             }
         }
+    }
+
+    #[test]
+    fn tinyasr_requires_model_field() {
+        let provider = ProviderConfig {
+            kind: "tinyasr".into(),
+            ..Default::default()
+        };
+        assert!(
+            Catalog::builtin()
+                .resolve_provider("tinyasr", &provider, CapabilityRole::Speech)
+                .is_err()
+        );
     }
 }

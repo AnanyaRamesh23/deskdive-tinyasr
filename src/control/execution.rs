@@ -771,16 +771,28 @@ impl Work {
         let drop_target = live.drag_destination(&target);
         // Button providers recheck their own pin immediately before dispatch.
         // A pointer/foreground probe here would bind an unrelated application.
+        let native_empty_foreground = matches!(
+            live.action,
+            PolicyAction::Native(
+                ResolvedStep::LaunchApp(_)
+                    | ResolvedStep::OpenUrl(_)
+                    | ResolvedStep::FocusWindow(_)
+            )
+        ) && target.evidence.foreground.is_none();
         if a.effect.requires_target_preflight()
             && self.binding.kind == SurfaceKind::Native
             && !matches!(live.action, PolicyAction::PressButton { .. })
         {
-            self.wait(async {
-                self.check_pins(&target, drop_target.as_ref())
-                    .await
-                    .map_err(|code| a.refuse_probe(code))
-            })
-            .await?;
+            let checked = self
+                .wait(async {
+                    Ok::<_, ControlError>(self.check_pins(&target, drop_target.as_ref()).await)
+                })
+                .await?;
+            match checked {
+                Ok(()) => {}
+                Err(RefusalCode::PreflightUnavailable) if native_empty_foreground => {}
+                Err(code) => return Err(a.refuse_probe(code)),
+            }
         }
         if check_entry && live.action.requires_entry_check() {
             live.entry = Some(

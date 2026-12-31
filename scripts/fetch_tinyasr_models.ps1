@@ -1,9 +1,9 @@
-﻿<#
+<#
 .SYNOPSIS
   Download TinyASR model packs externally into models\ with SHA-256 verification.
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\fetch_tinyasr_models.ps1 -Packs en,vad
-  powershell -ExecutionPolicy Bypass -File scripts\fetch_tinyasr_models.ps1 -Packs en-ru,hi,kn,vad,lid
+  powershell -ExecutionPolicy Bypass -Command "& '.\scripts\fetch_tinyasr_models.ps1' -Packs en-ru,vad"
+  powershell -ExecutionPolicy Bypass -Command "& '.\scripts\fetch_tinyasr_models.ps1' -Packs en,hi,kn,vad,lid"
 #>
 param(
   [string[]]$Packs = @("en", "vad"),
@@ -15,6 +15,9 @@ if (-not $OutDir) {
   $OutDir = Join-Path (Split-Path $PSScriptRoot -Parent) "models"
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+# Accept both PowerShell arrays (-Command ... -Packs en,vad) and single comma-joined strings (-File ... -Packs en,vad).
+$Packs = @($Packs | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 $BaseUrl = "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models"
 $Manifest = @{
@@ -48,7 +51,11 @@ foreach ($pack in $Packs) {
   $part = "$dest.part"
   $url = "$BaseUrl/$($entry.File)"
   Write-Host "[DL] $($entry.File) — $($entry.Desc)"
-  curl.exe -fsSL --retry 2 -o $part $url
+  & curl.exe -fsSL --retry 2 -o $part $url
+  if ($LASTEXITCODE -ne 0) {
+    Remove-Item -Force $part -ErrorAction SilentlyContinue
+    throw "Download failed for $($entry.File) (curl.exe exited with $LASTEXITCODE)"
+  }
   $actual = (Get-FileHash -Path $part -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($actual -ne $entry.Sha256) {
     Remove-Item -Force $part -ErrorAction SilentlyContinue

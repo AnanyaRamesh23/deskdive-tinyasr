@@ -421,11 +421,9 @@ impl Owner {
         let (input, mut rx) = mpsc::channel(128);
         let unread_feedback = Arc::new(AtomicUsize::new(0));
         let feedback_drained = Arc::new(Notify::new());
-        let deadline = self
-            .turn
-            .as_ref()
-            .and_then(|task| task.deadlines.response_end)
-            .unwrap_or_else(|| Instant::now() + self.brain_timeout);
+        // Bound the persistent stream to the shell horizon; per-response and
+        // max_task_secs deadlines are enforced on each response via snapshot.deadline.
+        let deadline = Instant::now() + std::time::Duration::from_secs(u32::MAX.into());
         let mut ctx = self.stream_context(deadline);
         ctx.command_origin = if self.turn.is_none() {
             Some(CommandOrigin::ProvisionalSpeech)
@@ -1794,7 +1792,7 @@ impl Owner {
             .filter(|s| !s.is_empty())
             .unwrap_or(text)
             .trim()
-            .trim_end_matches(['.', '!', '。', '！'])
+            .trim_end_matches(['.', '!', '?', '।', '॥', '。', '！'])
             .to_lowercase()
             .as_str()
         {
@@ -1804,11 +1802,26 @@ impl Owner {
             | "停"
             | "стоп"
             | "остановись"
-            | "экстренная остановка" => {
+            | "экстренная остановка"
+            | "रुको"
+            | "रोको"
+            | "रुकिए"
+            | "बंद करो"
+            | "ನಿಲ್ಲಿಸಿ"
+            | "ನಿಲ್ಲು" => {
                 let _ = self.interrupt(Terminated).await;
                 true
             }
-            "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+            "cancel"
+            | "取消"
+            | "отмена"
+            | "отмени"
+            | "отменить"
+            | "रद्द करो"
+            | "रद्द करें"
+            | "कैंसिल करो"
+            | "ರದ್ದುಮಾಡಿ"
+            | "ರದ್ದು ಮಾಡಿ" => {
                 let _ = self.end_task().await;
                 true
             }
@@ -2023,11 +2036,17 @@ impl Owner {
             }
             None | Some(Err(_)) => {
                 self.partial(String::new());
-                if let Some(Err(_)) = event {
+                if let Some(Err(err)) = event {
+                    let detail = FailureDetail::from_model(&err);
                     tracing::warn!(
                         target: "deskdive::control::owner::dialogue",
+                        kind = ?detail.kind,
+                        error = %err,
+                        session_tag = self.session_tag.as_str(),
+                        generation = self.status.generation_id,
                         "voice_input_stopped"
                     );
+                    let _ = self.events.send(SessionEvent::Error(err.to_string()));
                 }
                 self.speech = None;
                 if self.status.state == Listening {
@@ -3361,5 +3380,189 @@ mod tests {
         assert!(owner.playback.is_some());
         assert!(owner.speech.is_some());
         assert_eq!(owner.status.state, Listening);
+    }
+
+    #[tokio::test]
+    async fn speech_stream_error_emits_session_error_and_returns_to_ready() {
+        let (mut owner, _) = autonomous_owner();
+        owner.models.capabilities.speech_input = true;
+        owner.status.state = Ready;
+        owner.listen();
+        assert_eq!(owner.status.state, Listening);
+        let mut events = owner.events.subscribe();
+
+        owner
+            .speech_event(VoiceInput::Raw(Some(Err(ModelError::Unavailable(
+                "Microphone queue full".into(),
+            )))))
+            .await;
+
+        assert!(owner.speech.is_none());
+        assert_eq!(owner.status.state, Ready);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Error(text)) if text.contains("Microphone queue full")
+        ));
+    }
+
+    #[tokio::test]
+    async fn spoken_control_handles_hindi_and_kannada_stop_and_cancel() {
+        let (mut owner, _) = autonomous_owner();
+        owner.config.wake_enabled = true;
+        owner.config.wake_words = vec!["Sankalpa".into()];
+        owner.listen();
+
+        for phrase in ["Sankalpa रुको।", "Sankalpa ನಿಲ್ಲಿಸಿ"] {
+            assert!(owner.spoken_control(phrase).await, "{phrase}");
+        }
+        for phrase in ["Sankalpa रद्द करो", "Sankalpa ರದ್ದುಮಾಡಿ"] {
+            assert!(owner.spoken_control(phrase).await, "{phrase}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_target_refreshes_brain_observation_and_clears_when_protected() {
+        let desktop = Arc::new(crate::desktop::FakeDesktop::new());
+        let w1 = crate::desktop::WindowInfo {
+            id: "w1".into(),
+            title: "Calculator".into(),
+            app: Some("calc.exe".into()),
+            editable: None,
+            bounds: Some(crate::desktop::Rect {
+                x: 100,
+                y: 100,
+                width: 400,
+                height: 500,
+            }),
+        };
+        let w2 = crate::desktop::WindowInfo {
+            id: "w2".into(),
+            title: "Editor".into(),
+            app: Some("editor.exe".into()),
+            editable: Some(true),
+            bounds: Some(crate::desktop::Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            }),
+        };
+        desktop.set_active_window(Some(w1));
+
+        let mut models = build_models(&RoutingConfig::default()).unwrap();
+        models.brain = Arc::new(Continuations(Arc::default()));
+        models.capabilities.speech_input = true;
+        models.capabilities.declared.structured_tools = crate::models::StructuredTools::Declared;
+        let mut owner = Owner::new(
+            ControlConfig::default(),
+            desktop.clone(),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            Some(Arc::new(MockAudio::new())),
+            models,
+            ControlRuntime {
+                voice_output: Some(Arc::new(Voice::default())),
+                ..Default::default()
+            },
+        );
+        owner.status.state = Running;
+        owner.begin_turn();
+        owner.start_turn(BrainInput::Text("minimize".into()));
+
+        async fn drive_jobs(owner: &mut Owner) {
+            while let Some(job) = owner.job.take() {
+                let (work, completion) = job.await;
+                owner.active_command = None;
+                owner.record_work(&work);
+                owner.last = work.last;
+                owner.status.observation_id = owner.last.as_ref().map(|o| o.observation_id);
+                owner.complete(completion).await;
+            }
+        }
+
+        let obs1 = desktop.observe(Default::default()).await.unwrap();
+        let rev = owner.status.scene_revision;
+        {
+            let brain = owner.dialogue.as_mut().unwrap();
+            brain.frames.begin_epoch(None, rev);
+            brain.offer(&obs1, rev);
+            brain.acknowledge(crate::frame::FrameDelivery::Sent(obs1.observation_id), rev);
+        }
+        owner.last = Some(obs1.clone());
+        owner.status.observation_id = Some(obs1.observation_id);
+
+        // Foreground shifts after obs1 so preflight fails with StaleTarget.
+        desktop.set_active_window(Some(w2));
+        let envelope1 = Envelope {
+            session_id: owner.status.session_id.clone(),
+            generation_id: owner.status.generation_id,
+            seq: owner.status.next_seq,
+            command_id: "key-1".into(),
+            observation_id: Some(obs1.observation_id),
+            scene_revision: rev,
+        };
+        emit(
+            &mut owner,
+            BrainEvent::Update {
+                envelope: envelope1,
+                update: Update::Ready(Action::Key {
+                    chord: vec!["Escape".into()],
+                }),
+            },
+        )
+        .await;
+        drive_jobs(&mut owner).await;
+
+        let refreshed = owner
+            .last
+            .clone()
+            .expect("stale_target should refresh frame");
+        assert!(refreshed.observation_id > obs1.observation_id);
+        assert_eq!(
+            refreshed.active_window.as_ref().map(|w| w.id.as_str()),
+            Some("w2")
+        );
+
+        // Acknowledge refreshed frame, then shift foreground to a protected window.
+        let rev2 = owner.status.scene_revision;
+        owner.dialogue.as_mut().unwrap().acknowledge(
+            crate::frame::FrameDelivery::Sent(refreshed.observation_id),
+            rev2,
+        );
+        desktop.set_active_window(Some(crate::desktop::WindowInfo {
+            id: "pm".into(),
+            title: "Vault".into(),
+            app: Some("Bitwarden.exe".into()),
+            editable: None,
+            bounds: Some(crate::desktop::Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            }),
+        }));
+        let envelope2 = Envelope {
+            session_id: owner.status.session_id.clone(),
+            generation_id: owner.status.generation_id,
+            seq: owner.status.next_seq,
+            command_id: "key-2".into(),
+            observation_id: Some(refreshed.observation_id),
+            scene_revision: rev2,
+        };
+        emit(
+            &mut owner,
+            BrainEvent::Update {
+                envelope: envelope2,
+                update: Update::Ready(Action::Key {
+                    chord: vec!["Escape".into()],
+                }),
+            },
+        )
+        .await;
+        drive_jobs(&mut owner).await;
+
+        assert!(
+            owner.last.is_none(),
+            "protected capture failure must clear stale frame rather than retaining it"
+        );
     }
 }

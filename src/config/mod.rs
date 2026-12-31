@@ -96,8 +96,18 @@ impl LoadedConfig {
 
     pub(crate) fn read(path: &Path) -> Result<Self, ModelError> {
         let source = read_source(path).map_err(read_error)?;
-        let (doc, app, migrated) = migrate::parse(&source, false)?;
+        let (doc, mut app, migrated) = migrate::parse(&source, false)?;
         let explicit_routes = doc.contains_key("routing") || doc.contains_key("providers");
+        app.config_dir = ConfigBaseDir(
+            std::path::absolute(path)
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .or_else(|| {
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                }),
+        );
         Ok(Self {
             app,
             explicit_routes,
@@ -194,9 +204,21 @@ use local_id;
 
 local_id!(SkinId);
 
+#[derive(Clone, Debug, Default)]
+pub struct ConfigBaseDir(pub Option<PathBuf>);
+
+impl PartialEq for ConfigBaseDir {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub config_dir: ConfigBaseDir,
     pub version: Option<u32>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
@@ -252,6 +274,7 @@ impl std::fmt::Debug for AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_dir: ConfigBaseDir::default(),
             version: Some(2),
             providers: BTreeMap::new(),
             routing: RoleRoutes::default(),
@@ -869,7 +892,7 @@ fn reference(name: &str, env: bool) -> Result<(), ModelError> {
     Ok(())
 }
 
-pub const PROVIDER_KINDS: [&str; 15] = [
+pub const PROVIDER_KINDS: [&str; 16] = [
     "openai-compat",
     "openai-responses",
     "anthropic",
@@ -882,6 +905,7 @@ pub const PROVIDER_KINDS: [&str; 15] = [
     "systemone",
     "openai-decisions",
     "openai-transcribe",
+    "tinyasr",
     "openai-grounding",
     "vla-msgpack",
     "aggregate",
@@ -1014,6 +1038,7 @@ impl ProviderConfig {
             vision_format: None,
             grounding_format: None,
             grounding_refine: None,
+            config_dir: None,
         }
     }
 
@@ -1156,6 +1181,10 @@ impl AppConfig {
 
     pub fn from_toml_str(source: &str) -> Result<Self, ModelError> {
         migrate::parse(source, false).map(|(_, app, _)| app)
+    }
+
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.0.as_deref()
     }
 
     pub fn validate(&self) -> Result<(), ModelError> {

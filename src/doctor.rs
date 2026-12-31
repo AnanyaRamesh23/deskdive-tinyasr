@@ -1145,7 +1145,8 @@ pub(crate) async fn models(
     let mut dexter = false;
     let mut vlx = false;
     for (_, provider) in &selected {
-        let profile = provider.profile();
+        let mut profile = provider.profile();
+        profile.config_dir = config.config_dir().map(std::path::Path::to_path_buf);
         let key = profile.credential_env();
         let fix = key
             .map(key_fix)
@@ -1173,6 +1174,23 @@ pub(crate) async fn models(
             profile.adapter.as_str(),
             "disabled" | "os" | "direct" | "passthrough"
         ) {
+            continue;
+        }
+        if profile.adapter == "tinyasr" {
+            let model_label = profile
+                .model
+                .as_deref()
+                .map(|m| format!("tinyasr ({m})"))
+                .unwrap_or_else(|| "tinyasr".into());
+            match deskdive::models::speech::validate_local_speech_profile(&profile) {
+                Ok(()) => report.check(model_label, true, DoctorDetailPresent, ""),
+                Err(err) => report.check(
+                    model_label,
+                    false,
+                    err.to_string(),
+                    "Run scripts/fetch_tinyasr_models.ps1 or check [providers.tinyasr] model path",
+                ),
+            }
             continue;
         }
         let Ok(url) = deskdive::diagnostics::public_probe_url(&profile) else {
@@ -1374,7 +1392,7 @@ pub async fn run(
             let profile = provider.profile();
             if matches!(
                 profile.adapter.as_str(),
-                "disabled" | "os" | "direct" | "local" | "passthrough"
+                "disabled" | "os" | "direct" | "local" | "passthrough" | "tinyasr"
             ) {
                 continue;
             }

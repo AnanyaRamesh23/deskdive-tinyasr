@@ -11,7 +11,9 @@ use tinyasr::{Event, Files, Models, Options, Session};
 
 fn read_maybe_gz(path: &Path) -> Vec<u8> {
     let raw = std::fs::read(path).expect("read file");
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"))
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
         || (raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b)
     {
         let mut dec = GzDecoder::new(raw.as_slice());
@@ -94,7 +96,9 @@ fn join_words(words: &[tinyasr::Word]) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 4 {
-        eprintln!("usage: bench_tinyasr <model.tzf.gz> <vad.onnx.gz> <lang> <wav> [--hotwords a,b]");
+        eprintln!(
+            "usage: bench_tinyasr <model.tzf.gz> <vad.onnx.gz> <lang> <wav> [--hotwords a,b] [--threads n]"
+        );
         std::process::exit(2);
     }
     let (model_p, vad_p, lang, wav_p) = (
@@ -104,6 +108,11 @@ fn main() {
         Path::new(&args[3]),
     );
     let mut hotwords: Vec<String> = Vec::new();
+    let mut threads: usize = std::env::var("TINYASR_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(4)
+        .max(1);
     let mut i = 4;
     while i < args.len() {
         if args[i] == "--hotwords"
@@ -115,6 +124,11 @@ fn main() {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .collect();
+            i += 2;
+        } else if args[i] == "--threads"
+            && let Some(val) = args.get(i + 1)
+        {
+            threads = val.parse::<usize>().unwrap_or(threads).max(1);
             i += 2;
         } else {
             i += 1;
@@ -131,7 +145,7 @@ fn main() {
         vad: &vad_bytes,
     })
     .expect("load tinyasr");
-    models.set_threads(4);
+    models.set_threads(threads);
     let load_ms = t_load.elapsed().as_millis();
 
     let t_stream = Instant::now();

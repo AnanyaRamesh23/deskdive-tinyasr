@@ -2150,7 +2150,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Sesi Beyin rolüne aktar",
         ],
 
-        // Protocol labels in PROVIDER_KINDS order (15)
+        // Protocol labels in PROVIDER_KINDS order (16)
         ProtocolOpenAiCompat => [
             "OpenAI compatible",
             "OpenAI 兼容接口",
@@ -2275,6 +2275,17 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Распознавание OpenAI",
             "OpenAI-Transkription",
             "OpenAI döküm",
+        ],
+        ProtocolTinyAsr => [
+            "TinyASR local speech",
+            "TinyASR 本地语音",
+            "TinyASR ローカル音声",
+            "TinyASR 로컬 음성",
+            "Voz local TinyASR",
+            "Fala local TinyASR",
+            "Локальная речь TinyASR",
+            "TinyASR lokale Sprache",
+            "TinyASR yerel konuşma",
         ],
         ProtocolOpenAiGrounding => [
             "OpenAI grounding",
@@ -7051,6 +7062,17 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Raspoznavanie OpenAI",
             "OpenAI-Transkription",
             "OpenAI dokum",
+        ],
+        ProtocolTinyAsr => [
+            "TinyASR local speech",
+            "TinyASR local speech",
+            "TinyASR local speech",
+            "TinyASR local speech",
+            "Voz local TinyASR",
+            "Fala local TinyASR",
+            "Lokalnaya rech TinyASR",
+            "TinyASR lokale Sprache",
+            "TinyASR yerel konusma",
         ],
         ProtocolOpenAiGrounding => [
             "OpenAI grounding",

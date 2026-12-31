@@ -63,6 +63,7 @@ pub(super) struct Work {
     pub capture_failed: std::sync::atomic::AtomicBool,
     /// Client captures return to their own slot and never become Brain feedback.
     pub client_frame: bool,
+    pub refresh_after_receipt: bool,
     pub last: Option<Observation>,
 }
 
@@ -1067,6 +1068,12 @@ impl Work {
                                     resolved_window_id = Some(chosen.id.clone());
                                 }
                                 FocusMatch::Ambiguous(matches) => {
+                                    tracing::debug!(
+                                        intent = "focus_window",
+                                        outcome = "ambiguous",
+                                        matches = matches.len(),
+                                        "semantic_action_result"
+                                    );
                                     return Ok(ResultMsg::Failed(
                                         crate::desktop::focus::format_ambiguous(&target, &matches),
                                     ));
@@ -1119,6 +1126,14 @@ impl Work {
                             target
                         };
                         self.before_native(&before, None, None).await?;
+                        #[cfg(windows)]
+                        let before_windows = if name == "launch_app" && self.policy.win32() {
+                            crate::desktop::win32::visible_window_ids().await
+                        } else {
+                            Vec::new()
+                        };
+                        #[cfg(not(windows))]
+                        let before_windows: Vec<String> = Vec::new();
                         let dispatch = native::dispatch(self, name, &target).await?;
                         self.attempt.as_ref().unwrap().mark(id, dispatch);
                         if dispatch != DispatchDisposition::Dispatched {
@@ -1129,15 +1144,24 @@ impl Work {
                             started_at,
                             completed_at: Instant::now(),
                         };
+                        let before_id = before.active_window.as_ref().map(|w| w.id.clone());
                         #[cfg(windows)]
                         if name == "open_url" && self.policy.win32() {
                             let cancel = self.ctx.cancellation_token.clone();
+                            let before_id = before_id.as_deref();
                             return Ok(crate::desktop::win32::Launcher::reconcile_open_url(
                                 &target,
                                 receipt,
                                 cancel,
                                 |handler| async move {
-                                    native::reconcile_foreground(self, &handler, receipt).await
+                                    native::reconcile_foreground(
+                                        self,
+                                        &handler,
+                                        before_id,
+                                        &[],
+                                        receipt,
+                                    )
+                                    .await
                                 },
                             )
                             .await);
@@ -1148,7 +1172,20 @@ impl Work {
                             if !self.policy.win32() {
                                 return Ok(executed(receipt, None));
                             }
-                            let result = native::reconcile_foreground(self, &target, receipt).await;
+                            let result = native::reconcile_foreground(
+                                self,
+                                &target,
+                                before_id.as_deref(),
+                                &before_windows,
+                                receipt,
+                            )
+                            .await;
+                            tracing::debug!(
+                                intent = "launch_app",
+                                verified = result.is_ok(),
+                                detail = ?result.as_ref().err(),
+                                "semantic_action_result"
+                            );
                             return Ok(match result {
                                 Ok(evidence) => ResultMsg::Verified(evidence),
                                 Err(error) => ResultMsg::AppliedUnverified {
@@ -1234,6 +1271,10 @@ impl Work {
                 }
             };
             if let Some(reason) = reason {
+                // Capture post-action screen (or clear stale frame on failure) when requested for autonomous turns.
+                if self.refresh_after_receipt {
+                    let _ = self.after(receipt).await;
+                }
                 return Ok(ResultMsg::AppliedUnverified { receipt, reason });
             }
         }

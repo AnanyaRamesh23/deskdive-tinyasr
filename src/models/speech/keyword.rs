@@ -19,7 +19,7 @@ use tokio::{
 };
 
 fn separator(c: char) -> bool {
-    c.is_whitespace() || ",.!?:;-，。！？、：；…—–".contains(c)
+    c.is_whitespace() || ",.!?:;-।॥，。！？、：；…—–".contains(c)
 }
 
 /// Return the longest valid prefix and the command as slices of the original transcript.

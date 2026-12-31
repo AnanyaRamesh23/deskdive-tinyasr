@@ -126,6 +126,7 @@ pub(super) fn protocol(kind: &str, ui: Ui) -> String {
         K::ProtocolSystemOne,
         K::ProtocolOpenAiDecisions,
         K::ProtocolOpenAiTranscribe,
+        K::ProtocolTinyAsr,
         K::ProtocolOpenAiGrounding,
         K::ProtocolVlaMsgpack,
         K::ProtocolAggregate,
@@ -164,6 +165,9 @@ fn kind_of(p: &ProviderConfig) -> &str {
 fn endpoint(p: &ProviderConfig) -> Option<String> {
     if let Some(ep) = &p.endpoint {
         return Some(ep.clone());
+    }
+    if kind_of(p) == "tinyasr" {
+        return None;
     }
     p.resolved_access().ok()?.endpoint
 }
@@ -219,6 +223,9 @@ fn validate_endpoint(p: &ProviderConfig) -> Result<(), K> {
         .resolve_protocol(p)
         .map_err(|_| K::ModelsInvalidRoute)?;
     let Some(ep) = endpoint(p) else {
+        if protocol == WireProtocol::TinyAsr {
+            return Ok(());
+        }
         return Err(if protocol == WireProtocol::DashScopeRealtime {
             K::ModelsInvalidWorkspace
         } else {
@@ -366,6 +373,7 @@ impl ProviderForm {
                     | "gemini-http"
                     | "ollama"
                     | "openai-transcribe"
+                    | "tinyasr"
                     | "openai-decisions"
                     | "cerebras"
                     | "sglang-omni"

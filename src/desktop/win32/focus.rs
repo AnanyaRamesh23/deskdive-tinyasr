@@ -25,9 +25,9 @@ use windows_sys::Win32::{
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
     UI::WindowsAndMessaging::{
-        EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetPropW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WindowFromPoint,
+        EnumChildWindows, EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetPropW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WindowFromPoint,
     },
 };
 
@@ -141,10 +141,7 @@ unsafe extern "system" {
     fn GetApplicationUserModelId(process: HANDLE, length: *mut u32, id: *mut u16) -> i32;
 }
 
-/// Query the process that owns this HWND. An unpackaged process or a
-/// shared host may have no usable AUMID, even with a matching title.
-fn registered_app_id(id: &str) -> Option<String> {
-    let hwnd = parse_hwnd_id(id)? as HWND;
+fn hwnd_app_id(hwnd: HWND) -> Option<String> {
     let pid = process_id(hwnd)?;
     let process = open_process(pid)?;
     const APPLICATION_USER_MODEL_ID_MAX_LENGTH: usize = 130;
@@ -158,6 +155,35 @@ fn registered_app_id(id: &str) -> Option<String> {
     }
     let value = buffer.get(..len as usize)?.strip_suffix(&[0])?;
     String::from_utf16(value).ok().filter(|id| !id.is_empty())
+}
+
+/// Query the process that owns this HWND (or, for UWP `ApplicationFrameWindow`
+/// hosts, its unique hosted `Windows.UI.Core.CoreWindow` child).
+fn registered_app_id(id: &str) -> Option<String> {
+    let hwnd = parse_hwnd_id(id)? as HWND;
+    if let Some(aumid) = hwnd_app_id(hwnd) {
+        return Some(aumid);
+    }
+    if window_class(hwnd).as_deref() != Some("ApplicationFrameWindow") {
+        return None;
+    }
+    unsafe extern "system" fn collect_core(child: HWND, data: LPARAM) -> i32 {
+        if window_class(child).as_deref() == Some("Windows.UI.Core.CoreWindow")
+            && let Some(aumid) = hwnd_app_id(child)
+        {
+            let found = unsafe { &mut *(data as *mut Vec<String>) };
+            if !found
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&aumid))
+            {
+                found.push(aumid);
+            }
+        }
+        1
+    }
+    let mut found = Vec::new();
+    unsafe { EnumChildWindows(hwnd, Some(collect_core), (&raw mut found) as LPARAM) };
+    (found.len() == 1).then(|| found.pop().unwrap())
 }
 
 pub(crate) async fn registered_window(
@@ -584,6 +610,11 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
         hit,
         ..target.evidence
     };
+    if target.evidence.foreground.is_none()
+        && foreground.integrity(current_integrity()) == CheckResult::Elevated
+    {
+        return CheckResult::Elevated;
+    }
     let result = target.check(
         crate::surface::SurfaceKind::Native,
         None,
@@ -591,6 +622,20 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
         sampled.as_ref(),
     );
     if result != Matched {
+        if result == Changed {
+            let fg_id_changed = target.evidence.foreground.as_ref().map(|w| &w.id)
+                != live.foreground.as_ref().map(|w| &w.id);
+            let fg_changed = target.evidence.foreground != live.foreground;
+            let geom_changed = target.evidence.geometry != live.geometry;
+            let hit_changed = target.evidence.hit != live.hit;
+            tracing::debug!(
+                fg_id_changed,
+                fg_changed,
+                geom_changed,
+                hit_changed,
+                "win32_preflight_changed"
+            );
+        }
         return result;
     }
     // Embedded content can have a different token from the pinned root.
@@ -704,9 +749,14 @@ fn activate_hwnd(
     if unsafe { GetForegroundWindow() } == hwnd {
         return Ok(true);
     }
-    // Restore or an independent shell activation can still settle after a
-    // rejected request. Never retry activation or accept a title match.
-    let accepted = unsafe { SetForegroundWindow(hwnd) } != 0;
+    // Never fall back to another window or title match if activation is refused.
+    // If Windows denies SetForegroundWindow due to background foreground lock,
+    // emit one zero-delta marked input sample and re-check the exact pinned HWND.
+    let mut accepted = unsafe { SetForegroundWindow(hwnd) } != 0;
+    if !accepted && !cancelled.load(Ordering::Acquire) && super::input::nudge_foreground_lock() {
+        check()?;
+        accepted = unsafe { SetForegroundWindow(hwnd) } != 0;
+    }
     let deadline = Instant::now() + FOREGROUND_SETTLE_TIMEOUT;
     let mut foreground = unsafe { GetForegroundWindow() };
     while foreground != hwnd && Instant::now() < deadline {
@@ -877,9 +927,15 @@ mod tests {
         );
         assert_eq!(found.class.as_deref(), Some("Static"));
         assert!(window_title(untitled.0).is_empty());
+        // Query untitled_bounds inside PhysicalPixels so source and
+        // window_coverage() use the same DPI awareness context on scaled displays.
+        let untitled_bounds = {
+            let _pixels = PhysicalPixels::enter().unwrap();
+            outer_bounds(untitled.0).unwrap()
+        };
         assert_eq!(
             app_coverage(
-                outer_bounds(untitled.0).unwrap(),
+                untitled_bounds,
                 ObservationAllowlist(&crate::config::PrivacyConfig {
                     excluded_apps: vec![expected_exe],
                     ..Default::default()

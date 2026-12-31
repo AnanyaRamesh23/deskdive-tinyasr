@@ -1,7 +1,7 @@
 # DeskDive TinyASR Integration — Change Plan (Option A)
 
-**Working Repo:** `C:\Users\anany\OneDrive\Attachments\Desktop\deskdive-tinyasr` (branch `feat/tinyasr-native`)  
-**Untouched:** `sankalpa/`, `sankalpa-lite/`
+**DeskDive Crate Version:** `0.5.2` (branch `main` / `feat/tinyasr-native`)  
+**Note:** `tinyasr` is enabled in default Cargo features (`default = ["tray", "tinyasr"]`); `flate2` adds `zlib-rs` alongside `miniz_oxide` / `crc32fast` in `Cargo.lock`.
 
 ## Strategy (Option A — Safe Incremental Default)
 

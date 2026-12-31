@@ -1,5 +1,6 @@
 # DeskDive with NATIVE in-process tinyASR (zero loopback server, 100% offline STT).
-# Build: cargo build --release --features tinyasr
+# tinyasr is enabled in default Cargo features; pass --no-default-features to omit it.
+# Build: cargo build --release --bin deskdive
 # Run:   deskdive.exe run --config deskdive-tinyasr.toml
 version = 2
 

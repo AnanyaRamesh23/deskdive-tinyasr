@@ -288,6 +288,12 @@ mod native {
         mouse(0, 0, (delta * WHEEL_DELTA as i32) as u32, MOUSEEVENTF_WHEEL)
     }
 
+    /// Emit a zero-delta marked mouse sample so Windows treats this process as
+    /// having recent input before a verified `SetForegroundWindow` call.
+    pub(crate) fn nudge_foreground_lock() -> bool {
+        mouse(0, 0, 0, MOUSEEVENTF_MOVE).is_ok()
+    }
+
     fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -322,9 +328,24 @@ mod native {
             "right" | "arrowright" => VK_RIGHT,
             "up" | "arrowup" => VK_UP,
             "down" | "arrowdown" => VK_DOWN,
-            "pageup" => VK_PRIOR,
-            "pagedown" => VK_NEXT,
+            "pageup" | "page_up" | "pgup" => VK_PRIOR,
+            "pagedown" | "page_down" | "pgdn" => VK_NEXT,
             "capslock" => VK_CAPITAL,
+            "back" => VK_BACK,
+            "clear" => VK_CLEAR,
+            "add" | "plus" => VK_ADD,
+            "subtract" | "minus" => VK_SUBTRACT,
+            "multiply" => VK_MULTIPLY,
+            "divide" => VK_DIVIDE,
+            "decimal" => VK_DECIMAL,
+            "printscreen" | "prtsc" | "snapshot" => VK_SNAPSHOT,
+            name if name.starts_with("numpad") => {
+                let digit = name.strip_prefix("numpad")?.parse::<u16>().ok()?;
+                if digit > 9 {
+                    return None;
+                }
+                VK_NUMPAD0 + digit
+            }
             // Key names such as Ctrl+C are case insensitive.
             name if name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic() => {
                 u16::from(name.as_bytes()[0].to_ascii_uppercase())
@@ -891,6 +912,32 @@ mod native {
                 })
                 .count();
             assert_eq!(taps, 2);
+        }
+
+        #[test]
+        fn named_key_resolves_extended_calculator_and_editing_aliases() {
+            for (alias, vk) in [
+                ("back", VK_BACK),
+                ("clear", VK_CLEAR),
+                ("page_up", VK_PRIOR),
+                ("pgup", VK_PRIOR),
+                ("page_down", VK_NEXT),
+                ("pgdn", VK_NEXT),
+                ("add", VK_ADD),
+                ("plus", VK_ADD),
+                ("subtract", VK_SUBTRACT),
+                ("minus", VK_SUBTRACT),
+                ("multiply", VK_MULTIPLY),
+                ("divide", VK_DIVIDE),
+                ("decimal", VK_DECIMAL),
+                ("printscreen", VK_SNAPSHOT),
+                ("prtsc", VK_SNAPSHOT),
+                ("snapshot", VK_SNAPSHOT),
+                ("numpad0", VK_NUMPAD0),
+                ("numpad9", VK_NUMPAD9),
+            ] {
+                assert_eq!(named_key(alias), Some(vk), "{alias}");
+            }
         }
     }
 }

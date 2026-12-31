@@ -57,7 +57,7 @@ pub(super) fn profiled(
         }
     };
     let target = if compact && motor == super::MotorMode::Direct {
-        json!({"type":"array","description":"[x,y] screen fraction from top left in [0,1] (never pixels or [0,1000])","items":coordinate,"minItems":2,"maxItems":2})
+        json!({"type":"array","description":"[x,y] decimal screen fraction from top left in [0,1], e.g. [0.75,0.2] (never pixels or [0,1000])","items":coordinate,"minItems":2,"maxItems":2})
     } else if motor == super::MotorMode::Direct {
         json!({
             "type":"object",
@@ -130,11 +130,16 @@ pub(super) fn profiled(
         ),
         function(
             "key",
-            r#"Press a key chord. Supply separate key names, e.g. ["Ctrl","L"]."#,
+            r#"Press a key or chord, e.g. ["Ctrl","L"], ["Alt","F4"], ["Escape"], or ["Win","Down"]. Supply separate key names; use key for shortcuts and special keys like Escape or Enter."#,
             json!({"chord":{"type":"array","items":string}}),
             &["chord"],
         ),
-        function("text", "Type text", json!({"text":string}), &["text"]),
+        function(
+            "text",
+            r#"Type literal text into a focused editor, field, or window (works directly in Calculator for expressions like "25+35=" or "144/12="; use key for shortcuts or Escape/Enter)."#,
+            json!({"text":string}),
+            &["text"],
+        ),
         function(
             "inspect",
             "Inspect the screen or target",
@@ -196,7 +201,7 @@ pub(super) fn profiled(
         ),
         function(
             "action_block",
-            "When blocks are enabled, propose 1 to 3 sequential steps. Use exactly one action per item.",
+            "When blocks are enabled, propose 1 to 3 sequential steps (split longer sequences across calls). Use exactly one action per item.",
             json!({"steps":{"type":"array","minItems":1,"maxItems":ActionBlock::MAX_STEPS,
                 "items":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,"properties":{
                     "move":{"type":"object","properties":{"target":target},"required":["target"]},
@@ -215,9 +220,9 @@ pub(super) fn profiled(
         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
         function(
             "semantic_action",
-            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.",
+            "Request a native action such as focus_window (also restores minimized windows), launch_app, open_url or clipboard_paste. Use click or key (e.g. [\"Alt\",\"F4\"] to close) to minimize or close a window.",
             json!({
-                "intent":string,
+                "intent":{"type":"string","enum":["focus_window","launch_app","open_url","clipboard_paste","click"]},
                 "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},
                 "expected_effect":{"type":"string","description":"Describe the expected change for verification."}
             }),
@@ -288,8 +293,7 @@ impl From<ModelError> for ToolError {
     }
 }
 
-pub(in crate::models) const SCHEMA_SUMMARY: &str =
-    "Previous tool batch rejected. No actions ran. Retry with the declared argument schema.";
+pub(in crate::models) const SCHEMA_SUMMARY: &str = "Previous tool batch rejected. No actions ran. Retry with the declared argument schema (coordinates must be [0.0..1.0] screen fractions, never pixels or [0,1000]; action_block allows 1 to 3 steps).";
 
 pub(in crate::models) fn correction<T>(result: &Result<T, ToolError>, fresh: bool) -> Value {
     let mut report = feedback(result);
@@ -533,63 +537,141 @@ pub(in crate::models) fn canonical_name(name: &str) -> &str {
     }
 }
 
+fn normalize_key_fields(fields: &mut serde_json::Map<String, Value>) -> Result<(), ModelError> {
+    let conflict = || invalid("Conflicting tool arguments");
+    if let Some(value) = fields.remove("keys")
+        && fields.insert("chord".into(), value).is_some()
+    {
+        return Err(conflict());
+    }
+    if let Some(key) = fields.get("key")
+        && !key.is_string()
+    {
+        return Err(conflict());
+    }
+    if let Some(key) = fields.remove("key")
+        && fields.insert("chord".into(), key).is_some()
+    {
+        return Err(conflict());
+    }
+    if let Some(chord) = fields.get_mut("chord") {
+        if let Some(text) = chord.as_str() {
+            *chord = text
+                .split('+')
+                .map(|key| key.trim())
+                .filter(|key| !key.is_empty())
+                .map(Value::from)
+                .collect();
+        } else if let Some(items) = chord.as_array_mut() {
+            let mut split = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                if let Some(s) = item.as_str()
+                    && s.len() > 1
+                    && s.contains('+')
+                {
+                    let parts: Vec<_> = s
+                        .split('+')
+                        .map(|part| part.trim())
+                        .filter(|part| !part.is_empty())
+                        .map(Value::from)
+                        .collect();
+                    if parts.is_empty() {
+                        split.push(item.clone());
+                    } else {
+                        split.extend(parts);
+                    }
+                } else {
+                    split.push(item.clone());
+                }
+            }
+            *items = split;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_target_fields(fields: &mut serde_json::Map<String, Value>) -> Result<(), ModelError> {
+    let conflict = || invalid("Conflicting tool arguments");
+    let mut target = match (fields.remove("x"), fields.remove("y")) {
+        (Some(x), Some(y)) => Some(json!([x, y])),
+        (None, None) => None,
+        _ => return Err(conflict()),
+    };
+    for key in ["point", "query"] {
+        if let Some(value) = fields.remove(key)
+            && target.replace(json!({(key):value})).is_some()
+        {
+            return Err(conflict());
+        }
+    }
+    if let Some(value) = target
+        && fields.insert("target".into(), value).is_some()
+    {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+fn normalize_wait_fields(fields: &mut serde_json::Map<String, Value>) -> Result<(), ModelError> {
+    let conflict = || invalid("Conflicting tool arguments");
+    for from in ["duration_ms", "milliseconds"] {
+        if let Some(value) = fields.remove(from)
+            && fields.insert("ms".to_owned(), value).is_some()
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
+fn normalize_block_steps(args: &mut Value) -> Result<(), ModelError> {
+    let Some(steps) = args.get_mut("steps").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for step in steps {
+        let Some(obj) = step.as_object_mut() else {
+            continue;
+        };
+        if obj.len() == 1 {
+            for (alias, canonical) in [
+                ("type", "type_text"),
+                ("text", "type_text"),
+                ("key", "press_key"),
+                ("keypress", "press_key"),
+                ("mouse_move", "move"),
+            ] {
+                if let Some(val) = obj.remove(alias) {
+                    obj.insert(canonical.into(), val);
+                    break;
+                }
+            }
+        }
+        if let Some(press) = obj.get_mut("press_key").and_then(Value::as_object_mut) {
+            normalize_key_fields(press)?;
+        }
+        if let Some(wait) = obj.get_mut("wait").and_then(Value::as_object_mut) {
+            normalize_wait_fields(wait)?;
+        }
+        for name in ["move", "click", "scroll"] {
+            if let Some(inner) = obj.get_mut(name).and_then(Value::as_object_mut) {
+                normalize_target_fields(inner)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // Normalize only complete function arguments. Keep original names and wire
 // items intact for provider signatures, retries and ordered sibling feedback.
 fn normalize_tool_args(name: &str, args: &mut Value) -> Result<(), ModelError> {
     let Some(fields) = args.as_object_mut() else {
         return Ok(());
     };
-    let conflict = || invalid("Conflicting tool arguments");
-    let mut rename = |from: &str, to: &str| -> Result<(), ModelError> {
-        if let Some(value) = fields.remove(from)
-            && fields.insert(to.to_owned(), value).is_some()
-        {
-            return Err(conflict());
-        }
-        Ok(())
-    };
     match name {
-        "key" => {
-            rename("keys", "chord")?;
-            if let Some(key) = fields.get("key")
-                && !key.is_string()
-            {
-                return Err(conflict());
-            }
-            if let Some(key) = fields.remove("key")
-                && fields.insert("chord".into(), key).is_some()
-            {
-                return Err(conflict());
-            }
-            if let Some(chord) = fields.get_mut("chord")
-                && let Some(text) = chord.as_str()
-            {
-                *chord = text.split('+').map(|key| Value::from(key.trim())).collect();
-            }
-        }
-        "wait" => {
-            rename("duration_ms", "ms")?;
-            rename("milliseconds", "ms")?;
-        }
-        "move" | "click" | "scroll" | "inspect" => {
-            let mut target = match (fields.remove("x"), fields.remove("y")) {
-                (Some(x), Some(y)) => Some(json!([x, y])),
-                (None, None) => None,
-                _ => return Err(conflict()),
-            };
-            for key in ["point", "query"] {
-                if let Some(value) = fields.remove(key)
-                    && target.replace(json!({(key):value})).is_some()
-                {
-                    return Err(conflict());
-                }
-            }
-            if let Some(value) = target
-                && fields.insert("target".into(), value).is_some()
-            {
-                return Err(conflict());
-            }
-        }
+        "key" => normalize_key_fields(fields)?,
+        "wait" => normalize_wait_fields(fields)?,
+        "move" | "click" | "scroll" | "inspect" => normalize_target_fields(fields)?,
+        "action_block" => return normalize_block_steps(args),
         _ => {}
     }
     Ok(())
@@ -630,18 +712,25 @@ pub(in crate::models) fn checked(
         }
         Ok(validated(update)?)
     };
-    validate().inspect_err(|failure| warn_rejected(name, &args, failure.code))
+    validate().inspect_err(|failure| warn_rejected(name, &args, failure))
 }
 
-fn warn_rejected(name: &str, args: &Value, tool_code: &'static str) {
+fn warn_rejected(name: &str, args: &Value, failure: &ToolError) {
     let category = if schema(name).is_some() {
         "desktop"
     } else {
         "unknown"
     };
+    let reason = if name == "save_screenshot" {
+        "save_screenshot arguments rejected".to_owned()
+    } else {
+        failure.error.to_string()
+    };
     tracing::warn!(
         category,
-        tool_code,
+        tool = name,
+        tool_code = failure.code,
+        reason = %reason,
         field_count = args.as_object().map_or(0, |a| a.len()),
         "tool_rejected"
     );
@@ -680,9 +769,27 @@ fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
             .as_f64()
             .filter(|v| (0.0..=1.0).contains(v))
             .ok_or_else(|| {
-                invalid(format!(
-                    r#"{field}.{key} must be a number in [0,1] (use {{"x":0.5,"y":0.5}})"#
-                ))
+                let detail = if let Some(n) = value[key].as_f64() {
+                    if n > 1.0 {
+                        let scaled = if n <= 1000.0 { n / 1000.0 } else { 0.5 };
+                        format!(
+                            r#"got {n}; divide 0..1000 values by 1000 (e.g. {n} -> {scaled:.3}) or pixels by screen size to get a 0.0..1.0 screen fraction like [0.5,0.5] or {{"x":0.5,"y":0.5}}"#
+                        )
+                    } else {
+                        format!(r#"got {n}, use [0.5,0.5] or {{"x":0.5,"y":0.5}}"#)
+                    }
+                } else {
+                    let kind = match &value[key] {
+                        Value::Null => "null",
+                        Value::Bool(_) => "bool",
+                        Value::Number(_) => "number",
+                        Value::String(_) => "string",
+                        Value::Array(_) => "array",
+                        Value::Object(_) => "object",
+                    };
+                    format!(r#"got {kind}, use [0.5,0.5] or {{"x":0.5,"y":0.5}}"#)
+                };
+                invalid(format!("{field}.{key} must be a number in [0,1] ({detail})"))
             })
     };
     Ok(NormPoint {
@@ -853,6 +960,28 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
         "action_block" => {
             let mut steps = args["steps"].clone();
             normalize_block_targets(&mut steps, true)?;
+            let Some(items) = steps.as_array() else {
+                return Err(invalid("Expected 1 to 3 complete action steps"));
+            };
+            if !(1..=crate::control::ActionBlock::MAX_STEPS).contains(&items.len()) {
+                return Err(invalid(format!(
+                    "action_block supports 1 to {} steps per call (got {}; split extra steps across calls)",
+                    crate::control::ActionBlock::MAX_STEPS,
+                    items.len()
+                )));
+            }
+            for (i, item) in items.iter().enumerate() {
+                if serde_json::from_value::<crate::control::ActionBlockStep>(item.clone()).is_err()
+                {
+                    let keys = item
+                        .as_object()
+                        .map(|m| m.keys().cloned().collect::<Vec<_>>().join(","))
+                        .unwrap_or_else(|| "non-object".into());
+                    return Err(invalid(format!(
+                        "action_block step[{i}] with keys [{keys}] is invalid; each step must be one of move, click, type_text, press_key, scroll, wait"
+                    )));
+                }
+            }
             return serde_json::from_value(steps)
                 .map(Update::Block)
                 .map_err(|_| invalid("Expected 1 to 3 complete action steps"));
@@ -1392,6 +1521,40 @@ mod tests {
             json!({"target":{"point":[0.5,0.722]}}),
         )
         .expect_err("grounded mode must reject point arrays");
+        assert!(err.is_target_mismatch(), "{}", err.error);
+    }
+
+    #[test]
+    fn block_normalization_supports_aliases_and_preserves_grounded_mismatch() {
+        let key_block = json!({"steps":[
+            {"key":{"key":"Ctrl+A"}},
+            {"keypress":{"keys":["Alt+F4"]}},
+            {"wait":{"duration_ms":25}}
+        ]});
+        let parsed = checked(super::super::MotorMode::Direct, "action_block", key_block)
+            .map_err(|err| err.error)
+            .unwrap();
+        assert!(matches!(parsed, Update::Block(_)));
+
+        let pointer_block = json!({"steps":[
+            {"type":{"text":"hello"}},
+            {"mouse_move":{"x":0.4,"y":0.6}}
+        ]});
+        let parsed = checked(
+            super::super::MotorMode::Direct,
+            "action_block",
+            pointer_block.clone(),
+        )
+        .map_err(|err| err.error)
+        .unwrap();
+        assert!(matches!(parsed, Update::Block(_)));
+
+        let err = checked(
+            super::super::MotorMode::Grounded,
+            "action_block",
+            pointer_block,
+        )
+        .expect_err("grounded mode must reject mouse_move coordinates");
         assert!(err.is_target_mismatch(), "{}", err.error);
     }
 }

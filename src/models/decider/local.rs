@@ -29,8 +29,25 @@ pub struct LocalDecider {
     pub wake_words: Vec<String>,
 }
 
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}' // Combining diacritical marks
+            | '\u{0900}'..='\u{0903}' // Devanagari signs
+            | '\u{093A}'..='\u{094F}' // Devanagari vowel signs & virama
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{0C81}'..='\u{0C83}' // Kannada signs
+            | '\u{0CBC}'
+            | '\u{0CBE}'..='\u{0CCD}' // Kannada vowel signs & virama (U+0CCD)
+            | '\u{0CD5}'..='\u{0CD6}'
+            | '\u{0CE2}'..='\u{0CE3}'
+            | '\u{200C}'..='\u{200D}' // ZWNJ / ZWJ inside Indic ligatures
+    )
+}
+
 fn normalized(text: &str) -> String {
-    text.split(|c: char| !c.is_alphanumeric())
+    text.split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -58,6 +75,10 @@ impl LocalDecider {
             "帮我",
             "можешь ",
             "пожалуйста ",
+            "कृपया ",
+            "ज़रा ",
+            "जरा ",
+            "ದಯವಿಟ್ಟು ",
         ] {
             phrase = phrase.strip_prefix(prefix).unwrap_or(phrase).trim_start();
         }
@@ -96,6 +117,19 @@ fn chatter(phrase: &str) -> bool {
             | "хорошо"
             | "ладно"
             | "угу"
+            | "नमस्ते"
+            | "धन्यवाद"
+            | "शुक्रिया"
+            | "ठीक है"
+            | "हाँ"
+            | "हां"
+            | "अच्छा"
+            | "ನಮಸ್ಕಾರ"
+            | "ಧನ್ಯವಾದ"
+            | "ಧನ್ಯವಾದಗಳು"
+            | "ಸರಿ"
+            | "ಹೌದು"
+            | "ಹೂಂ"
     ) || [
         "i ",
         "we ",
@@ -112,13 +146,19 @@ fn chatter(phrase: &str) -> bool {
         "我在",
         "他说",
         "她说",
+        "मैं ",
+        "हम ",
+        "वह ",
+        "ನಾನು ",
+        "ನಾವು ",
+        "ಅವರು ",
     ]
     .iter()
     .any(|prefix| phrase.starts_with(prefix))
 }
 
 fn instruction(phrase: &str) -> bool {
-    let verbs = [
+    let svo_verbs = [
         "click",
         "open",
         "close",
@@ -155,10 +195,47 @@ fn instruction(phrase: &str) -> bool {
         "вставь",
         "перетащи",
     ];
-    phrase
-        .split_whitespace()
-        .next()
-        .is_some_and(|verb| verbs.contains(&verb))
+    let sov_verbs = [
+        // Hindi (Devanagari) verbs (SVO or SOV order)
+        "खोलो",
+        "खोलें",
+        "खोलिए",
+        "चलाओ",
+        "चलाएं",
+        "लिखो",
+        "लिखें",
+        "दबाओ",
+        "दबाएं",
+        "चुनो",
+        "चुनें",
+        "सहेजो",
+        "सहेजें",
+        "हटाओ",
+        "मिटाओ",
+        "रोको",
+        "रुको",
+        "रुकिए",
+        // Kannada verbs (SVO or SOV order)
+        "ತೆರೆಯಿರಿ",
+        "ತೆರೆ",
+        "ಮುಚ್ಚಿ",
+        "ಮುಚ್ಚು",
+        "ಒತ್ತಿ",
+        "ಒತ್ತು",
+        "ಬರೆಯಿರಿ",
+        "ಬರೆ",
+        "ಆಯ್ಕೆಮಾಡಿ",
+        "ಉಳಿಸಿ",
+        "ಅಳಿಸಿ",
+        "ನಿಲ್ಲಿಸಿ",
+        "ನಿಲ್ಲು",
+        "ರದ್ದುಮಾಡಿ",
+    ];
+    let mut words = phrase.split_whitespace();
+    let first = words.next();
+    let last = words.last().or(first);
+    first.is_some_and(|verb| svo_verbs.contains(&verb) || sov_verbs.contains(&verb))
+        || last.is_some_and(|verb| sov_verbs.contains(&verb))
         || [
             "double click ",
             "right click ",
@@ -177,6 +254,28 @@ fn instruction(phrase: &str) -> bool {
         ]
         .iter()
         .any(|v| phrase.starts_with(v))
+        || [
+            "क्लिक करो",
+            "क्लिक करें",
+            "बंद करो",
+            "बंद करें",
+            "टाइप करो",
+            "टाइप करें",
+            "स्क्रॉल करो",
+            "स्क्रॉल करें",
+            "कॉपी करो",
+            "पेस्ट करो",
+            "रद्द करो",
+            "रद्द करें",
+            "ಕ್ಲಿಕ್ ಮಾಡಿ",
+            "ಟೈಪ್ ಮಾಡಿ",
+            "ಸ್ಕ್ರಾಲ್ ಮಾಡಿ",
+            "ಕಾಪಿ ಮಾಡಿ",
+            "ಪೇಸ್ಟ್ ಮಾಡಿ",
+            "ಬದಲಿಸಿ",
+        ]
+        .iter()
+        .any(|v| phrase.starts_with(v) || phrase.ends_with(v))
 }
 
 impl Decider for LocalDecider {
@@ -320,5 +419,28 @@ mod tests {
             compare(&before, &image([0, 0, 0, 0])),
             Verdict::Contradicted { .. }
         ));
+    }
+
+    #[test]
+    fn classify_handles_hindi_and_kannada_commands_and_chatter() {
+        use AddressabilityVerdict::*;
+
+        let decider = LocalDecider {
+            wake_words: vec!["Sankalpa".into()],
+        };
+        for (text, expected) in [
+            ("Sankalpa नोटपैड खोलो।", Command),
+            ("Sankalpa, कृपया फाइल सहेजो", Command),
+            ("Sankalpa बंद करो", Command),
+            ("Sankalpa नमस्ते", Ignore),
+            ("Sankalpa मैं ठीक हूँ", Ignore),
+            ("Sankalpa। ನೋಟ್‌ಪ್ಯಾಡ್ ತೆರೆಯಿರಿ", Command),
+            ("Sankalpa ದಯವಿಟ್ಟು ಕ್ಲಿಕ್ ಮಾಡಿ", Command),
+            ("Sankalpa ನಿಲ್ಲಿಸಿ", Command),
+            ("Sankalpa ನಮಸ್ಕಾರ", Ignore),
+            ("Sankalpa ನಾನು ಬರುತ್ತೇನೆ", Ignore),
+        ] {
+            assert_eq!(decider.classify(text, &[]), expected, "{text}");
+        }
     }
 }

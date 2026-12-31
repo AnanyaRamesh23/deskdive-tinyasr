@@ -307,6 +307,8 @@ pub(super) fn verify_focused_window_id(observation: &Observation, expected_id: &
 pub(super) async fn reconcile_foreground(
     work: &mut work::Work,
     target: &str,
+    before_active_id: Option<&str>,
+    before_window_ids: &[String],
     receipt: Receipt,
 ) -> Result<Evidence, ControlError> {
     use crate::desktop::{FocusMatch, win32_plan};
@@ -319,6 +321,19 @@ pub(super) async fn reconcile_foreground(
     let poll = || async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         Ok::<_, DesktopError>(())
+    };
+    let wait_or_ambiguous = async |ambiguous: Option<ControlError>| -> Result<(), ControlError> {
+        match work.wait(poll()).await {
+            Ok(()) => Ok(()),
+            Err(ControlError::Model(ModelError::DeadlineExceeded)) => {
+                if let Some(err) = ambiguous {
+                    Err(err)
+                } else {
+                    Err(ControlError::Model(ModelError::DeadlineExceeded))
+                }
+            }
+            Err(err) => Err(err),
+        }
     };
     let id = loop {
         let windows = work
@@ -334,19 +349,74 @@ pub(super) async fn reconcile_foreground(
         {
             // The pinned Start ID is opaque. Never wait for a fabricated
             // executable or activate another app that shares its host.
-            if let Some(id) = work
-                .wait(platform::registered_window(windows, app_id))
-                .await?
+            match work
+                .wait(platform::registered_window(windows.clone(), app_id))
+                .await
             {
-                break id;
+                Ok(Some(id)) => break id,
+                Ok(None) => {
+                    work.wait(poll()).await?;
+                    continue;
+                }
+                Err(ControlError::Desktop(DesktopError::Backend(msg)))
+                    if msg.contains("Ambiguous") =>
+                {
+                    if !before_window_ids.is_empty() {
+                        let fresh: Vec<_> = windows
+                            .iter()
+                            .filter(|w| !before_window_ids.iter().any(|id| id == &w.id))
+                            .cloned()
+                            .collect();
+                        if !fresh.is_empty()
+                            && let Ok(Some(matched)) =
+                                work.wait(platform::registered_window(fresh, app_id)).await
+                        {
+                            break matched;
+                        }
+                    }
+                    let frame = work.capture_raw(work.capture_request.clone(), None).await?;
+                    if let Some(active) = &frame.active_window
+                        && before_active_id != Some(active.id.as_str())
+                        && let Some(candidate) = windows.iter().find(|w| w.id == active.id).cloned()
+                        && let Ok(Some(matched)) = work
+                            .wait(platform::registered_window(vec![candidate], app_id))
+                            .await
+                    {
+                        break matched;
+                    }
+                    wait_or_ambiguous(Some(DesktopError::Backend(msg).into())).await?;
+                    continue;
+                }
+                Err(other) => return Err(other),
             }
-            work.wait(poll()).await?;
-            continue;
         }
         match win32_plan::pick_launch_window(&windows, target)? {
             FocusMatch::Unique(window) => break window.id.clone(),
-            FocusMatch::Ambiguous(_) => {
-                return Err(DesktopError::Backend("Ambiguous launch window".into()).into());
+            FocusMatch::Ambiguous(candidates) => {
+                if !before_window_ids.is_empty() {
+                    let fresh: Vec<_> = candidates
+                        .iter()
+                        .filter(|w| !before_window_ids.iter().any(|id| id == &w.id))
+                        .copied()
+                        .collect();
+                    if let [single] = fresh.as_slice() {
+                        break single.id.clone();
+                    }
+                }
+                // Multi-window apps (e.g. Windows 11 Notepad tabs or multiple Chrome windows)
+                // trigger Ambiguous across the full window list; if the shell just brought
+                // a fresh matching window into focus, bind directly to its HWND.
+                let frame = work.capture_raw(work.capture_request.clone(), None).await?;
+                if let Some(active) = &frame.active_window
+                    && before_active_id != Some(active.id.as_str())
+                    && let Some(matched) = candidates.iter().find(|w| w.id == active.id)
+                {
+                    break matched.id.clone();
+                }
+                wait_or_ambiguous(Some(
+                    DesktopError::Backend("Ambiguous launch window".into()).into(),
+                ))
+                .await?;
             }
             FocusMatch::None => work.wait(poll()).await?,
         }

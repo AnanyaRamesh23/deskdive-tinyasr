@@ -701,6 +701,8 @@ pub struct ProfileConfig {
     pub grounding_format: Option<crate::config::GroundingReplyFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grounding_refine: Option<crate::config::GroundingRefineMode>,
+    #[serde(skip)]
+    pub config_dir: Option<std::path::PathBuf>,
 }
 
 /// Five-axis capability declaration established by configuration, adapter support, and negotiation.

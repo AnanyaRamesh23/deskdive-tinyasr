@@ -389,7 +389,24 @@ pub async fn dispatch_provider(path: &Path, action: ProviderCommand) -> Result<V
                 app.providers.get(&name).cloned()
             }
             .ok_or_else(|| ModelError::Config("Provider does not exist".into()))?;
-            let mut url = diagnostics::public_probe_url(&provider.profile())?;
+            let mut profile = provider.profile();
+            profile.config_dir = app.config_dir().map(std::path::Path::to_path_buf);
+            if profile.adapter == "tinyasr" {
+                let status =
+                    if crate::models::speech::validate_local_speech_profile(&profile).is_ok() {
+                        ProbeStatus::Ok
+                    } else {
+                        ProbeStatus::Failed
+                    };
+                let probe = ProviderProbeResult {
+                    status,
+                    latency_ms: (status == ProbeStatus::Ok).then_some(0),
+                    stage: ProbeStage::Endpoint,
+                    http_status: None,
+                };
+                return to_value(probe).map_err(|e| ModelError::Config(e.to_string()));
+            }
+            let mut url = diagnostics::public_probe_url(&profile)?;
             url.set_query(None);
             let ws = matches!(url.scheme(), "ws" | "wss");
             let start = std::time::Instant::now();

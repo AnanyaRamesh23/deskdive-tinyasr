@@ -169,9 +169,15 @@ impl Models {
     #[cfg(feature = "std")]
     pub fn load_file(asr: impl AsRef<std::path::Path>, vad: impl AsRef<std::path::Path>) -> Result<Models, &'static str> {
         let vad_bytes = std::fs::read(vad).map_err(|_| "vad file: cannot read")?;
+        Self::load_file_with_vad_bytes(asr, &vad_bytes)
+    }
+
+    /// Load a `.tzf` recognizer directly from disk while taking Silero VAD ONNX bytes (e.g. from `.onnx.gz`).
+    #[cfg(feature = "std")]
+    pub fn load_file_with_vad_bytes(asr: impl AsRef<std::path::Path>, vad: &[u8]) -> Result<Models, &'static str> {
         Ok(Models {
             asr: crate::model::Model::from_file(asr.as_ref())?,
-            vad: Vad::from_onnx(&vad_bytes)?,
+            vad: Vad::from_onnx(vad)?,
             para: None,
             exec: None,
         })

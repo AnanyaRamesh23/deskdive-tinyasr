@@ -229,38 +229,61 @@ impl Codec for Gemini {
             reply.kind = Some(FinishKind::Filtered);
             return Ok(true);
         }
-        let candidate = record
-            .pointer_mut("/candidates/0")
-            .ok_or_else(invalid_response)?;
+        let Some(candidate) = record.pointer_mut("/candidates/0") else {
+            tracing::warn!(
+                target: "deskdive::models::brain::gemini_http",
+                has_candidates = record.get("candidates").is_some(),
+                has_prompt_feedback = record.get("promptFeedback").is_some(),
+                "gemini_http_missing_candidate"
+            );
+            return Err(invalid_response().into());
+        };
         if let Some(reason) = candidate["finishReason"].as_str()
             && reason != "STOP"
         {
-            reply.kind = Some(match reason {
+            let kind = match reason {
                 "MAX_TOKENS" => FinishKind::Length,
                 "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
                 | "IMAGE_SAFETY" => FinishKind::Filtered,
                 "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => FinishKind::Invalid,
                 _ => FinishKind::Incomplete,
-            });
+            };
+            tracing::warn!(
+                target: "deskdive::models::brain::gemini_http",
+                finish_reason = reason,
+                finish_kind = ?kind,
+                "gemini_http_non_stop_finish"
+            );
+            reply.kind = Some(kind);
             return Ok(true);
         }
         if candidate["finishReason"] == "STOP" && candidate["content"]["parts"].is_null() {
             return Ok(true);
         }
-        let parts = candidate["content"]["parts"]
-            .as_array_mut()
-            .ok_or_else(invalid_response)?;
+        let Some(parts) = candidate["content"]["parts"].as_array_mut() else {
+            tracing::warn!(
+                target: "deskdive::models::brain::gemini_http",
+                finish_reason = ?candidate["finishReason"].as_str(),
+                has_content = candidate.get("content").is_some(),
+                "gemini_http_missing_parts"
+            );
+            return Err(invalid_response().into());
+        };
         for part in parts.drain(..) {
             if let Some(function) = part.get("functionCall") {
                 let id = function.get("id").and_then(Value::as_str);
+                let Some(name) = function["name"].as_str() else {
+                    tracing::warn!(
+                        target: "deskdive::models::brain::gemini_http",
+                        "gemini_http_missing_function_name"
+                    );
+                    return Err(invalid_response().into());
+                };
                 reply.calls.push(Call {
                     id: id
                         .map(str::to_owned)
                         .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                    name: function["name"]
-                        .as_str()
-                        .ok_or_else(invalid_response)?
-                        .into(),
+                    name: name.into(),
                     arguments: function
                         .get("args")
                         .map_or_else(|| "{}".into(), Value::to_string),
@@ -281,6 +304,12 @@ impl Codec for Gemini {
     }
     fn finish(&self, reply: Reply, completed: bool, _: bool) -> Result<Assistant, ModelError> {
         if !completed {
+            tracing::warn!(
+                target: "deskdive::models::brain::gemini_http",
+                reply_kind = ?reply.kind,
+                calls = reply.calls.len(),
+                "gemini_http_incomplete_finish"
+            );
             return Err(invalid_response());
         }
         Ok(Assistant {

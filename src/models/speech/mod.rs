@@ -100,6 +100,30 @@ pub fn build(
     bind(profile, api_key, Billing::default())
 }
 
+/// Validate local on-disk model assets for in-process speech engines without probing any network socket.
+pub fn validate_local_speech_profile(profile: &ProfileConfig) -> Result<(), ModelError> {
+    if profile.adapter != "tinyasr" {
+        return Ok(());
+    }
+    #[cfg(feature = "tinyasr")]
+    {
+        let cfg = tinyasr::TinyAsrConfig::resolve(profile, &Billing::default())?;
+        if !cfg.model_path.is_file() {
+            return Err(ModelError::Config(format!(
+                "tinyasr model file not found: {}",
+                cfg.model_path.display()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "tinyasr"))]
+    {
+        Err(ModelError::Config(
+            "tinyasr support is not enabled in this build (rebuild with --features tinyasr)".into(),
+        ))
+    }
+}
+
 pub(super) fn bind(
     profile: &ProfileConfig,
     api_key: Option<&str>,
@@ -136,9 +160,9 @@ pub(super) fn bind(
         "tinyasr" => {
             #[cfg(feature = "tinyasr")]
             {
-                if transcription_language(&billing)
-                    .is_some_and(|tag| !tag.eq_ignore_ascii_case("auto") && !valid_language_tag(tag))
-                {
+                if transcription_language(&billing).is_some_and(|tag| {
+                    !tag.eq_ignore_ascii_case("auto") && !valid_language_tag(tag)
+                }) {
                     return Err(ModelError::Config(
                         "Invalid transcription language tag".into(),
                     ));

@@ -86,9 +86,26 @@ impl RoutingConfig {
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ModelError> {
+        let path = path.as_ref();
         let source = fs::read_to_string(path)
             .map_err(|e| ModelError::Config(format!("Cannot read routing file ({})", e.kind())))?;
-        Self::from_toml_str(&source)
+        let mut config = Self::from_toml_str(&source)?;
+        let base_dir = std::path::absolute(path)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            });
+        if let Some(dir) = base_dir {
+            for profile in config.profiles.values_mut() {
+                if profile.adapter == "tinyasr" {
+                    profile.config_dir = Some(dir.clone());
+                }
+            }
+        }
+        Ok(config)
     }
 
     fn profile(&self, name: &str) -> Result<ProfileConfig, ModelError> {
@@ -623,6 +640,7 @@ impl super::RoutePlan {
             route.project_provider(&mut provider);
             let vision = brain::Vision::from(&provider);
             let mut profile = provider.profile();
+            profile.config_dir = app.config_dir().map(Path::to_path_buf);
             if route.role == super::CapabilityRole::Motor {
                 profile.apply_grounding(&app.control);
             }

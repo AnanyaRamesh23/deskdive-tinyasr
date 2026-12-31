@@ -210,6 +210,11 @@ pub enum ProbeFailure {
 
 /// Retain protocol information while resolving an unauthenticated diagnostic URL.
 pub fn public_probe_url(profile: &crate::models::ProfileConfig) -> Result<Url, ModelError> {
+    if profile.adapter == "tinyasr" {
+        return Err(ModelError::Config(
+            "tinyasr runs in-process without a network endpoint".into(),
+        ));
+    }
     let mut url = profile.probe_url()?;
     url.set_query(None);
     if profile.adapter == "ollama" {
@@ -437,6 +442,9 @@ pub async fn probe_routed(
         .resolved_access()
         .map_err(|_| ProbeFailure::Endpoint)?;
     let profile = provider.profile();
+    if profile.adapter == "tinyasr" {
+        return Err(ProbeFailure::Endpoint.into());
+    }
     let url = profile.probe_url().map_err(|_| ProbeFailure::Endpoint)?;
     let (key, _) = store
         .resolve(&provider)
@@ -791,5 +799,20 @@ mod tests {
         let msg = unavailable_hud_message(&outcome);
         assert!(msg.contains("zwlr_layer_shell_v1"));
         assert!(msg.contains("unmasked XWayland"));
+    }
+
+    #[tokio::test]
+    async fn tinyasr_skips_network_probe_urls() {
+        let provider = ProviderConfig {
+            kind: "tinyasr".into(),
+            model: Some("models/en-ru-uk.tzf.gz".into()),
+            ..Default::default()
+        };
+        assert!(public_probe_url(&provider.profile()).is_err());
+        let store = crate::config::EnvFileStore::new("unused");
+        assert!(matches!(
+            probe_routed(&provider, &store).await,
+            Err(RoutedProbeError::Request(ProbeFailure::Endpoint))
+        ));
     }
 }
